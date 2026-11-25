@@ -19,3 +19,5 @@ docker-compose.yml
 
 # Documentation
 *.md
+# Secrets for docker compose
+.env

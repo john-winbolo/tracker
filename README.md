@@ -127,6 +127,22 @@ With the login, `http://<server>:50005/pool` shows the registered hosts (name, r
 
 Every other path on port 50005 still gets the legacy game list output, byte for byte.
 
+### Environment variables
+
+The pool keys and the page login can also be given in environment variables, so a Docker container needs no mounted files.
+
+| Variable | Used when | Form |
+|----------|-----------|------|
+| `TRACKER_POOL_KEYS` | `-pool-keys` is not given | `id=key` entries split by commas: `1=a-long-random-pool-key` or `1=first-key,2=second-key` |
+| `TRACKER_POOL_PAGE_AUTH` | `-pool-page-auth` is not given | `user:password` |
+
+- The id, key and login rules are the same as for the files. A key given this way cannot contain a comma or a space; a key that has one must go in a key file.
+- A variable that is set but malformed stops the tracker at start. An error message names the entry number and never repeats a key or a password.
+- Giving both the flag and the variable for the same thing stops the tracker at start.
+- An unset or empty variable is the same as no flag: the pool is off, or the page is not served.
+
+Anyone who can run `docker inspect` on the container, or read the file the variables come from, can read these values.
+
 ## Project layout
 
 ```
@@ -199,7 +215,18 @@ The image's entrypoint is the tracker binary, so any command you set in Compose 
 
 Then apply it with `docker compose up -d`.
 
-To turn on the bot pool and its page, mount the key file and the auth file read-only and name them with flags:
+To turn on the bot pool and its page, put the two values in a file named `.env` next to `docker-compose.yml`:
+
+```
+TRACKER_POOL_KEYS=1=a-long-random-pool-key-of-16-to-64-bytes
+TRACKER_POOL_PAGE_AUTH=admin:a-long-random-password-used-nowhere-else
+```
+
+`docker-compose.yml` passes both variables to the container when they are set, and Compose reads `.env` by itself. Then run `docker compose up -d`. Keep the file private (`chmod 600 .env`). `.env` is in `.gitignore` and `.dockerignore`, so it is not committed and not copied into the image. Do not put quotes around the values. Without the file, or with a variable left out, the pool or the page stays off.
+
+With `docker run`, give the same two variables with `-e` or `--env-file`.
+
+The other way is to mount the key file and the auth file read-only and name them with flags:
 
 ```yaml
     command: ["-pool-keys", "/app/pool-keys.txt", "-pool-page-auth", "/app/pool-page-auth.txt"]

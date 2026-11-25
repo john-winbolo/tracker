@@ -720,6 +720,48 @@ func TestParseKeys(t *testing.T) {
 	}
 }
 
+func TestParseKeysEnv(t *testing.T) {
+	keys, err := ParseKeysEnv(" 1=winbolo-pool-test-key-0001 , 2=another=key-0123456789,")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(keys[1]) != "winbolo-pool-test-key-0001" || string(keys[2]) != "another=key-0123456789" || len(keys) != 2 {
+		t.Errorf("keys %q", keys)
+	}
+	// The same key gives the same bytes from a file line and from the
+	// environment form.
+	fileKeys, err := ParseKeys(strings.NewReader("1 winbolo-pool-test-key-0001\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(fileKeys[1]) != string(keys[1]) {
+		t.Errorf("file key %q, environment key %q", fileKeys[1], keys[1])
+	}
+	for _, bad := range []string{
+		"",
+		" , ,",
+		"1",
+		"winbolo-pool-test-key-0001",
+		"1 winbolo-pool-test-key-0001",
+		"1=winbolo pool test key 0001",
+		"0=winbolo-pool-test-key-0001",
+		"256=winbolo-pool-test-key-0001",
+		"x=winbolo-pool-test-key-0001",
+		"1=short",
+		"1=" + strings.Repeat("k", 65),
+		"1=winbolo-pool-test-key-0001,1=winbolo-pool-test-key-0002",
+	} {
+		if _, err := ParseKeysEnv(bad); err == nil {
+			t.Errorf("%q: no error", bad)
+		}
+	}
+	// An error never repeats the key text.
+	_, err = ParseKeysEnv("1=secret")
+	if err == nil || strings.Contains(err.Error(), "secret") {
+		t.Errorf("error %v", err)
+	}
+}
+
 func TestConcurrentHandle(t *testing.T) {
 	p := newTestPool(t, nil)
 	var wg sync.WaitGroup

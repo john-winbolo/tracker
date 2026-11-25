@@ -1,0 +1,2 @@
+# Secrets for docker compose (bot pool keys, pool page login)
+.env

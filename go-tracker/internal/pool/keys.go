@@ -50,18 +50,9 @@ func ParseKeys(r io.Reader) (map[byte][]byte, error) {
 		if len(fields) != 2 {
 			return nil, fmt.Errorf("line %d: want \"id key\"", line)
 		}
-		id, err := strconv.Atoi(fields[0])
-		if err != nil || id < 1 || id > 255 {
-			return nil, fmt.Errorf("line %d: key id must be a number from 1 to 255", line)
+		if err := addKey(keys, fields[0], fields[1]); err != nil {
+			return nil, fmt.Errorf("line %d: %w", line, err)
 		}
-		key := []byte(fields[1])
-		if len(key) < MinKeyLen || len(key) > MaxKeyLen {
-			return nil, fmt.Errorf("line %d: key must be %d to %d bytes, got %d", line, MinKeyLen, MaxKeyLen, len(key))
-		}
-		if _, dup := keys[byte(id)]; dup {
-			return nil, fmt.Errorf("line %d: key id %d given twice", line, id)
-		}
-		keys[byte(id)] = key
 	}
 	if err := s.Err(); err != nil {
 		return nil, err
@@ -70,4 +61,48 @@ func ParseKeys(r io.Reader) (map[byte][]byte, error) {
 		return nil, fmt.Errorf("no keys in file")
 	}
 	return keys, nil
+}
+
+// ParseKeysEnv reads keys from the text of an environment variable:
+// "id=key" entries split by commas, for example "1=first-key,2=second-key".
+// The id and key rules are those of the key file. The entry is split at its
+// first '=', so a key may contain '='. A key cannot contain a comma or a
+// space here; a key that has one must go in a key file. Spaces around an
+// entry are removed. Text with no entry is an error.
+func ParseKeysEnv(text string) (map[byte][]byte, error) {
+	keys := make(map[byte][]byte)
+	for i, entry := range strings.Split(text, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		id, key, ok := strings.Cut(entry, "=")
+		if !ok || strings.ContainsAny(key, " \t") {
+			return nil, fmt.Errorf("entry %d: want \"id=key\" with no spaces", i+1)
+		}
+		if err := addKey(keys, id, key); err != nil {
+			return nil, fmt.Errorf("entry %d: %w", i+1, err)
+		}
+	}
+	if len(keys) == 0 {
+		return nil, fmt.Errorf("no keys")
+	}
+	return keys, nil
+}
+
+// addKey checks one id and key and puts them in keys.
+func addKey(keys map[byte][]byte, idText, keyText string) error {
+	id, err := strconv.Atoi(idText)
+	if err != nil || id < 1 || id > 255 {
+		return fmt.Errorf("key id must be a number from 1 to 255")
+	}
+	key := []byte(keyText)
+	if len(key) < MinKeyLen || len(key) > MaxKeyLen {
+		return fmt.Errorf("key must be %d to %d bytes, got %d", MinKeyLen, MaxKeyLen, len(key))
+	}
+	if _, dup := keys[byte(id)]; dup {
+		return fmt.Errorf("key id %d given twice", id)
+	}
+	keys[byte(id)] = key
+	return nil
 }
