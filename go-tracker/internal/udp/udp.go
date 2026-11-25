@@ -9,6 +9,7 @@
 //   - 8-byte WBKA NAT keepalive carrying a game token
 //   - 8-byte PunchProbeRequest (STUN-style host self-probe)
 //   - 14-byte PunchRequest (joiner asking tracker to nudge a host)
+//   - bot pool packets: 'W', 'B', opcode 160 to 179 (see package pool)
 package udp
 
 import (
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/john-winbolo/tracker/go-tracker/internal/bans"
+	"github.com/john-winbolo/tracker/go-tracker/internal/pool"
 	"github.com/john-winbolo/tracker/go-tracker/internal/proto"
 	"github.com/john-winbolo/tracker/go-tracker/internal/registry"
 	"github.com/john-winbolo/tracker/go-tracker/internal/stats"
@@ -34,6 +36,7 @@ type Server struct {
 	bans   *bans.List
 	stats  *stats.Counters
 	logger *slog.Logger
+	pool   *pool.Pool
 
 	// inflight tracks goroutines spawned for DNS/register so we can report a
 	// peak to the HTTP stats page (mimicking the C tracker's "Most udp
@@ -43,9 +46,19 @@ type Server struct {
 	curMu    sync.Mutex
 }
 
+// Option changes a Server made by Listen.
+type Option func(*Server)
+
+// WithPool makes the server pass bot pool packets to p. Without it the
+// server has a pool with no keys, which answers each pool packet with
+// error 6 (the tracker has no pool).
+func WithPool(p *pool.Pool) Option {
+	return func(s *Server) { s.pool = p }
+}
+
 // Listen binds a UDP socket on addr (typically ":50000") and returns the
 // initialized Server. Caller is responsible for calling Serve.
-func Listen(addr string, reg *registry.Registry, bl *bans.List, s *stats.Counters, logger *slog.Logger) (*Server, error) {
+func Listen(addr string, reg *registry.Registry, bl *bans.List, s *stats.Counters, logger *slog.Logger, opts ...Option) (*Server, error) {
 	udpAddr, err := net.ResolveUDPAddr("udp4", addr)
 	if err != nil {
 		return nil, err
@@ -57,13 +70,20 @@ func Listen(addr string, reg *registry.Registry, bl *bans.List, s *stats.Counter
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Server{
+	srv := &Server{
 		conn:   conn,
 		reg:    reg,
 		bans:   bl,
 		stats:  s,
 		logger: logger,
-	}, nil
+	}
+	for _, o := range opts {
+		o(srv)
+	}
+	if srv.pool == nil {
+		srv.pool = pool.New(pool.Config{Logger: logger})
+	}
+	return srv, nil
 }
 
 // Close shuts down the listener. Safe to call multiple times.
@@ -110,8 +130,13 @@ func (s *Server) Serve(ctx context.Context) error {
 // handle dispatches a single received datagram. Hole-punch handlers run
 // inline because they're a registry lookup plus a sendto. INFO_PACKET runs
 // in a goroutine because it does a DNS reverse lookup.
+//
+// The pool test comes first: a pool packet can be 76 or 111 bytes long, the
+// two lengths of the legacy INFO_PACKET.
 func (s *Server) handle(b []byte, src netip.AddrPort) {
 	switch {
+	case pool.IsPoolPacket(b):
+		s.send(s.pool.Handle(b, src, time.Now()))
 	case proto.IsWBKA4(b):
 		s.handleWBKA4(src)
 	case proto.IsWBKA8(b):
@@ -145,6 +170,22 @@ func (s *Server) handle(b []byte, src netip.AddrPort) {
 	default:
 		s.logger.Debug("unrecognized UDP packet", "len", len(b), "src", src.String())
 	}
+}
+
+// send writes pool packets. A failed send is logged and dropped; the client
+// sends again on its own timer.
+func (s *Server) send(pkts []pool.Packet) {
+	for _, p := range pkts {
+		if _, err := s.conn.WriteToUDPAddrPort(p.Data, p.Dst); err != nil {
+			s.logger.Debug("pool send failed", "dst", p.Dst.String(), "err", err)
+		}
+	}
+}
+
+// PurgePool ends pool sessions that ran out of time and sends the server
+// list to the hosts when it changed. main calls it on a timer.
+func (s *Server) PurgePool(now time.Time) {
+	s.send(s.pool.Purge(now))
 }
 
 func (s *Server) handleWBKA4(src netip.AddrPort) {

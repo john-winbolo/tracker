@@ -4,18 +4,21 @@
 //
 // Listens on:
 //
-//	:50000/udp  — INFO_PACKET registration, WBKA keepalives, hole-punch
+//	:50000/udp  — INFO_PACKET registration, WBKA keepalives, hole-punch,
+//	              bot pool registration and sessions
 //	:50000/tcp  — full game list (text/MOTD format)
 //	:50001/tcp  — interesting-games subset
-//	:50005/tcp  — HTTP-ish web view
+//	:50005/tcp  — HTTP-ish web view, and the bot pool page at /pool
 //
-// Wire format on every port matches the C tracker byte-for-byte.
+// Wire format on every port matches the C tracker byte-for-byte. The bot
+// pool is new and has no C counterpart.
 package main
 
 import (
 	"context"
 	"flag"
 	"log/slog"
+	"net/netip"
 	"os"
 	"os/signal"
 	"sync"
@@ -24,6 +27,7 @@ import (
 
 	"github.com/john-winbolo/tracker/go-tracker/internal/bans"
 	"github.com/john-winbolo/tracker/go-tracker/internal/httpsrv"
+	"github.com/john-winbolo/tracker/go-tracker/internal/pool"
 	"github.com/john-winbolo/tracker/go-tracker/internal/registry"
 	"github.com/john-winbolo/tracker/go-tracker/internal/stats"
 	"github.com/john-winbolo/tracker/go-tracker/internal/tcp"
@@ -36,6 +40,9 @@ const (
 	defaultInterestingAddr = ":50001"
 	defaultHTTPAddr        = ":50005"
 	purgeInterval          = 30 * time.Second
+	// poolPurgeInterval is short so a pool session ends close to its 60 s
+	// limit, and the hosts get the new server list soon after.
+	poolPurgeInterval = 5 * time.Second
 )
 
 func main() {
@@ -45,6 +52,9 @@ func main() {
 		intAddr  = flag.String("interesting", defaultInterestingAddr, "TCP listen address (interesting-games subset)")
 		httpAddr = flag.String("http", defaultHTTPAddr, "TCP listen address (web view)")
 		bansFile = flag.String("bans", "", "Path to a bans file (one substring match per line; missing file is OK)")
+		poolKeys = flag.String("pool-keys", "", "Path to the bot pool key file (one \"id key\" pair per line); with none the pool is off")
+		poolHost = flag.Int("pool-max-hosts", pool.DefaultMaxHosts, "Most Bot Hosts in the bot pool")
+		poolSrv  = flag.Int("pool-max-servers", pool.DefaultMaxServers, "Most servers in the bot pool")
 		debug    = flag.Bool("debug", false, "Enable debug logging")
 	)
 	flag.Parse()
@@ -62,10 +72,35 @@ func main() {
 		os.Exit(1)
 	}
 
+	var keys map[byte][]byte
+	if *poolKeys != "" {
+		keys, err = pool.LoadKeys(*poolKeys)
+		if err != nil {
+			logger.Error("loading pool keys", "path", *poolKeys, "err", err)
+			os.Exit(1)
+		}
+	}
+	if *poolHost < 1 || *poolSrv < 1 {
+		logger.Error("-pool-max-hosts and -pool-max-servers must be at least 1")
+		os.Exit(1)
+	}
+	pl := pool.New(pool.Config{
+		Keys:       keys,
+		MaxHosts:   *poolHost,
+		MaxServers: *poolSrv,
+		Refused:    func(a netip.Addr) bool { return bl.Exists(a.String()) },
+		Logger:     logger,
+	})
+	if pl.Enabled() {
+		logger.Info("bot pool on", "keys", len(keys), "max_hosts", *poolHost, "max_servers", *poolSrv)
+	} else {
+		logger.Info("bot pool off (no -pool-keys file)")
+	}
+
 	reg := registry.New()
 	st := stats.New()
 
-	udpSrv, err := udp.Listen(*udpAddr, reg, bl, st, logger)
+	udpSrv, err := udp.Listen(*udpAddr, reg, bl, st, logger, udp.WithPool(pl))
 	if err != nil {
 		logger.Error("udp listen", "addr", *udpAddr, "err", err)
 		os.Exit(1)
@@ -95,17 +130,21 @@ func main() {
 		return httpsrv.Serve(ctx, *httpAddr, reg, st,
 			func() int64 { return st.PeakHTTPThreads.Load() },
 			func() int64 { return st.PeakUDPThreads.Load() },
-			logger)
+			pl, logger)
 	})
 	run("purge", func() error {
 		t := time.NewTicker(purgeInterval)
 		defer t.Stop()
+		pt := time.NewTicker(poolPurgeInterval)
+		defer pt.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return nil
 			case now := <-t.C:
 				reg.Purge(now)
+			case now := <-pt.C:
+				udpSrv.PurgePool(now)
 			}
 		}
 	})

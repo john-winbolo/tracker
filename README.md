@@ -21,10 +21,10 @@ The Go port produces the same bytes as the C tracker on every port, including it
 
 | Port        | Purpose |
 |-------------|---------|
-| `50000/udp` | Game registration (`INFO_PACKET`), `WBKA` NAT keepalives, and NAT hole-punch coordination |
+| `50000/udp` | Game registration (`INFO_PACKET`), `WBKA` NAT keepalives, NAT hole-punch coordination, and the bot pool |
 | `50000/tcp` | Full game list, in text/MOTD format |
 | `50001/tcp` | "Interesting" games only: not password-protected, fewer than 6 players, with unclaimed bases (or an open game) |
-| `50005/tcp` | Web view of the game list plus tracker statistics |
+| `50005/tcp` | Web view of the game list plus tracker statistics, and the bot pool page at `/pool` |
 
 Registrations expire if a server doesn't refresh them within 4 minutes 10 seconds.
 
@@ -34,6 +34,7 @@ Registrations expire if a server doesn't refresh them within 4 minutes 10 second
 - **Byte order.** Most fields are little-endian because the packet is a packed x86 struct. `StartTime` is the exception and is read big-endian. `ServerPort` is big-endian only for WinBolo 1.1.1–1.1.3.
 - **Advertised addresses.** Clients from 1.1.8 onward may advertise a UPnP/NAT-PMP-mapped external address. For older clients, the packet's source address is always used.
 - **Hole-punch packets.** These start with a `"WB"` header, use big-endian fields, and have opcodes 153–157.
+- **Bot pool packets.** These also start with `"WB"`, use opcodes 160–179 and big-endian fields, and carry the pool protocol version in byte 3. The tracker tests for them before it tests the length of a registration packet, so a pool packet of 76 or 111 bytes is never read as an `INFO_PACKET`. See [Bot pool](#bot-pool).
 
 `go-tracker/internal/proto` is the authoritative reference for the wire format. It contains every encoder and decoder, plus tests.
 
@@ -66,6 +67,9 @@ go build -o tracker ./cmd/tracker
 | `-interesting` | `:50001` | TCP listen address (interesting-games subset) |
 | `-http`        | `:50005` | Web view listen address |
 | `-bans`        | none     | Bans file: one entry per line, matched as a substring of the server's reverse-DNS name (or its IP address if there is no reverse DNS). A missing file is fine. |
+| `-pool-keys`   | none     | Bot pool key file (see [Bot pool](#bot-pool)). With no file the pool is off. A file that is given but cannot be read, or holds no valid key, stops the tracker at start. |
+| `-pool-max-hosts`   | `64` | Most Bot Hosts registered in the pool at one time |
+| `-pool-max-servers` | `64` | Most servers registered in the pool at one time |
 | `-debug`       | `false`  | Enable debug logging |
 
 Run the tests:
@@ -86,12 +90,38 @@ cmake -S . -B build && cmake --build build
 
 The C code builds on Linux (epoll, pthreads) and Windows (WSAPoll, Winsock).
 
+## Bot pool
+
+The bot pool lets WinBolo servers run their bots on Bot Hosts on other computers without a fixed list on either side. Each Bot Host and each server registers with the tracker under a shared pool key, and the tracker sends each host the list of servers in the pool. The tracker carries no bot traffic; once a host has the list, the host and the server talk to each other directly. The protocol is described in `plans/bot-pool.md` in the winbolo repository, and `go-tracker/internal/pool` holds the encoders and decoders.
+
+- **Transport.** UDP on port 50000, opcodes 160–168 (169–179 are reserved). A client sends HELLO, answers the tracker's CHALLENGE with a REGISTER that carries a MAC made with the pool key, and gets REGISTERED. After that every packet carries a session id, a sequence number and a MAC made with a session key. Neither side sends the pool key itself.
+- **Sessions.** A client sends an UPDATE every 15 seconds. A session with no valid UPDATE for 60 seconds ends. A new registration with the same instance id replaces the old session. HELLOs are answered at most 4 times in 10 seconds per address.
+- **Pool off.** Without `-pool-keys` the tracker answers every pool packet with error 6 ("the tracker has no pool").
+
+### Key file
+
+One `id key` pair per line. The id is a number from 1 to 255; the key is 16 to 64 bytes of text with no spaces, and is the same text the Bot Hosts and servers are given. Blank lines and lines that start with `#` are skipped. Several ids may be listed, so a new key can be added before the old one is removed.
+
+```
+# id key
+1 a-long-random-pool-key-of-16-to-64-bytes
+```
+
+Keep the file readable only by the tracker's user. Anyone with the key can register as a host or a server.
+
+### Pool page
+
+`http://<server>:50005/pool` shows the registered hosts (name, region, address, build, slots, free slots, free CPU, brains, and the host's row for each server it knows) and servers (name, region, address, build, game state, players, bots and where they run, held bots, whether it wants hosts, brains). A table lists each host and server pair where the builds differ or the host lacks a brain the server uses. The counters show registrations, refused registrations by reason, and sessions ended by time. `/pool.json` gives the same data as JSON.
+
+Every other path on port 50005 still gets the legacy game list output, byte for byte.
+
 ## Project layout
 
 ```
 go-tracker/
   cmd/tracker/        entry point: starts all listeners and purges expired games
   internal/proto/     packet encode/decode (no I/O)
+  internal/pool/      bot pool: packet codecs, sessions, server list (no I/O)
   internal/registry/  live game set, keyed by (IP, port, start time)
   internal/udp/       registration, keepalive and hole-punch server
   internal/tcp/       game-list servers (ports 50000 and 50001)
