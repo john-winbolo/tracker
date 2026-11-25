@@ -109,6 +109,9 @@ type CounterView struct {
 	SessionBadMAC uint64            `json:"session_packets_bad_mac"`
 	OldSequence   uint64            `json:"session_packets_old_sequence"`
 	UnknownID     uint64            `json:"session_packets_unknown_session"`
+	// PageLoginFailures is filled in by the HTTP server, which does the
+	// login check for the pool page.
+	PageLoginFailures uint64 `json:"page_login_failures"`
 }
 
 // Snapshot returns a copy of the pool's state. Sessions that have run out

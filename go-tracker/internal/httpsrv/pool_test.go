@@ -4,11 +4,14 @@ package httpsrv
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -22,12 +25,12 @@ import (
 
 // request runs one request through handleConn and returns every byte the
 // server wrote.
-func request(t *testing.T, req string, reg *registry.Registry, st *stats.Counters, pv PoolSource) []byte {
+func request(t *testing.T, req string, reg *registry.Registry, st *stats.Counters, pv PoolSource, auth *PageAuth) []byte {
 	t.Helper()
 	srv, cli := net.Pipe()
 	done := make(chan struct{})
 	go func() {
-		handleConn(srv, reg, st, func() int64 { return 3 }, func() int64 { return 4 }, pv, slog.Default())
+		handleConn(srv, reg, st, func() int64 { return 3 }, func() int64 { return 4 }, pv, auth, slog.Default())
 		close(done)
 	}()
 	if _, err := io.WriteString(cli, req); err != nil {
@@ -98,25 +101,130 @@ func TestLegacyOutputUnchangedWithPoolOn(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := poolWithHostAndServer(t)
+	auth := testAuth(t)
+	cred := authHeader("admin", "s3cret:with:colons")
 	for _, req := range []string{
 		"GET / HTTP/1.0\r\n\r\n",
+		"GET / HTTP/1.0\r\n" + cred + "\r\n\r\n",
 		"GET / HTTP/1.1\r\nHost: tracker\r\n\r\n",
 		"get /index.html HTTP/1.0\n\n",
 		"GET /poolx HTTP/1.0\r\n\r\n",
 		"GET /pool.jsonx HTTP/1.0\r\n\r\n",
 		"POST /pool HTTP/1.0\r\n\r\n",
+		"POST /pool HTTP/1.0\r\n" + cred + "\r\n\r\n",
 		"\r\n\r\n",
 	} {
-		for _, pv := range []PoolSource{nil, p} {
-			got := request(t, req, reg, st, pv)
+		for _, c := range []struct {
+			pv   PoolSource
+			auth *PageAuth
+		}{{nil, nil}, {p, nil}, {nil, auth}, {p, auth}} {
+			got := request(t, req, reg, st, c.pv, c.auth)
 			if !bytes.Equal(got, want.Bytes()) {
-				t.Errorf("%q (pool %v): output differs from the legacy bytes\ngot:  %q\nwant: %q", req, pv != nil, got, want.Bytes())
+				t.Errorf("%q (pool %v, auth %v): output differs from the legacy bytes\ngot:  %q\nwant: %q",
+					req, c.pv != nil, c.auth != nil, got, want.Bytes())
 			}
 		}
 	}
-	// With no pool source, /pool is a legacy request like any other.
-	if got := request(t, "GET /pool HTTP/1.0\r\n\r\n", reg, st, nil); !bytes.Equal(got, want.Bytes()) {
-		t.Errorf("/pool with no pool source: %q", got)
+	// Without -pool-page-auth the pool page is not served: its paths get
+	// the legacy output, with or without credentials.
+	for _, path := range []string{"/pool", "/pool/", "/pool.json"} {
+		for _, extra := range []string{"", cred + "\r\n"} {
+			req := "GET " + path + " HTTP/1.0\r\n" + extra + "\r\n"
+			if got := request(t, req, reg, st, p, nil); !bytes.Equal(got, want.Bytes()) {
+				t.Errorf("%q with no page password: %q", req, got)
+			}
+		}
+	}
+}
+
+// testAuth is a page password whose password contains ':'.
+func testAuth(t *testing.T) *PageAuth {
+	t.Helper()
+	a, err := ParsePageAuth(strings.NewReader("# pool page\n\nadmin:s3cret:with:colons\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+// authHeader is an Authorization header line, without its line end.
+func authHeader(user, pass string) string {
+	return "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
+}
+
+func TestPoolPageNeedsPassword(t *testing.T) {
+	p := poolWithHostAndServer(t)
+	auth := testAuth(t)
+	for _, path := range []string{"/pool", "/pool/", "/pool.json"} {
+		for _, hdr := range []string{
+			"",
+			authHeader("admin", "wrong") + "\r\n",
+			authHeader("other", "s3cret:with:colons") + "\r\n",
+			authHeader("admin", "s3cret") + "\r\n", // the password cut at its first ':'
+			authHeader("admin", "s3cret:with:colons!") + "\r\n",
+			"Authorization: Bearer abc\r\n",
+			"Authorization: Basic !!!\r\n",
+		} {
+			req := "GET " + path + " HTTP/1.1\r\nHost: t\r\n" + hdr + "\r\n"
+			out := string(request(t, req, registry.New(), stats.New(), p, auth))
+			head, body, _ := strings.Cut(out, "\r\n\r\n")
+			if !strings.HasPrefix(head, "HTTP/1.1 401 Unauthorized\r\n") ||
+				!strings.Contains(head, "\r\nWWW-Authenticate: Basic realm=\"WinBolo bot pool\"\r\n") ||
+				!strings.Contains(head, "\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\n") ||
+				!strings.Contains(head, "\r\nConnection: close") {
+				t.Errorf("%q: %q", req, out)
+			}
+			if strings.Contains(out, "Server One") {
+				t.Errorf("%q: pool data in a 401", req)
+			}
+		}
+	}
+	if n := auth.Failures(); n != 21 {
+		t.Errorf("failures = %d, want 21", n)
+	}
+	// The right credentials, with the header name in lower case.
+	out := string(request(t, "GET /pool.json HTTP/1.1\r\nauthorization: basic "+
+		base64.StdEncoding.EncodeToString([]byte("admin:s3cret:with:colons"))+"\r\n\r\n", registry.New(), stats.New(), p, auth))
+	if !strings.HasPrefix(out, "HTTP/1.1 200 OK\r\n") || !strings.Contains(out, `"page_login_failures": 21`) {
+		t.Errorf("lower-case header: %q", out)
+	}
+}
+
+func TestParsePageAuth(t *testing.T) {
+	a, err := ParsePageAuth(strings.NewReader("  admin:pa:ss  \n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !a.Check("admin", "pa:ss") || a.Check("admin", "pa") || a.Check("admin:pa", "ss") || a.Check("", "") {
+		t.Error("check wrong")
+	}
+	for _, bad := range []string{
+		"",
+		"# only a comment\n\n",
+		"admin\n",
+		":password\n",
+		"admin:\n",
+		"a:b\nc:d\n",
+	} {
+		if _, err := ParsePageAuth(strings.NewReader(bad)); err == nil {
+			t.Errorf("%q: no error", bad)
+		}
+	}
+	if _, err := LoadPageAuth(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Error("missing file: no error")
+	}
+	path := filepath.Join(t.TempDir(), "auth")
+	if err := os.WriteFile(path, []byte("# page\nadmin:x:y\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := LoadPageAuth(path); err != nil || !a.Check("admin", "x:y") {
+		t.Errorf("file: %v", err)
+	}
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadPageAuth(path); err == nil {
+		t.Error("empty file: no error")
 	}
 }
 
@@ -141,7 +249,7 @@ func TestPoolPageRequest(t *testing.T) {
 
 func TestPoolJSON(t *testing.T) {
 	p := poolWithHostAndServer(t)
-	out := request(t, "GET /pool.json HTTP/1.1\r\n\r\n", registry.New(), stats.New(), p)
+	out := request(t, "GET /pool.json HTTP/1.1\r\n"+authHeader("admin", "s3cret:with:colons")+"\r\n\r\n", registry.New(), stats.New(), p, testAuth(t))
 	head, body, ok := strings.Cut(string(out), "\r\n\r\n")
 	if !ok || !strings.HasPrefix(head, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n") {
 		t.Fatalf("header %q", head)
@@ -175,7 +283,7 @@ func TestPoolJSON(t *testing.T) {
 
 func TestPoolHTML(t *testing.T) {
 	p := poolWithHostAndServer(t)
-	out := string(request(t, "GET /pool HTTP/1.1\r\n\r\n", registry.New(), stats.New(), p))
+	out := string(request(t, "GET /pool HTTP/1.1\r\n"+authHeader("admin", "s3cret:with:colons")+"\r\n\r\n", registry.New(), stats.New(), p, testAuth(t)))
 	for _, want := range []string{
 		"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n",
 		"&lt;host &amp; co&gt;", // names are escaped
@@ -183,6 +291,7 @@ func TestPoolHTML(t *testing.T) {
 		"192.0.2.2:27500 (Server One): announcing, seats 0, ping -",
 		"host lacks Roost 0000000000000002",
 		"<tr><td>Registrations</td><td>2</td></tr>",
+		"<tr><td>Failed logins to this page</td><td>0</td></tr>",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("page lacks %q\n%s", want, out)
@@ -192,7 +301,7 @@ func TestPoolHTML(t *testing.T) {
 		t.Error("host name not escaped")
 	}
 
-	off := string(request(t, "GET /pool HTTP/1.1\r\n\r\n", registry.New(), stats.New(), pool.New(pool.Config{})))
+	off := string(request(t, "GET /pool HTTP/1.1\r\n"+authHeader("admin", "s3cret:with:colons")+"\r\n\r\n", registry.New(), stats.New(), pool.New(pool.Config{}), testAuth(t)))
 	if !strings.Contains(off, "The pool is off") {
 		t.Errorf("pool off page: %s", off)
 	}

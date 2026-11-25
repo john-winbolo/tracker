@@ -55,6 +55,7 @@ func main() {
 		poolKeys = flag.String("pool-keys", "", "Path to the bot pool key file (one \"id key\" pair per line); with none the pool is off")
 		poolHost = flag.Int("pool-max-hosts", pool.DefaultMaxHosts, "Most Bot Hosts in the bot pool")
 		poolSrv  = flag.Int("pool-max-servers", pool.DefaultMaxServers, "Most servers in the bot pool")
+		pageAuth = flag.String("pool-page-auth", "", "Path to a file with one \"user:password\" line for the /pool page; without it the page is not served")
 		debug    = flag.Bool("debug", false, "Enable debug logging")
 	)
 	flag.Parse()
@@ -97,6 +98,18 @@ func main() {
 		logger.Info("bot pool off (no -pool-keys file)")
 	}
 
+	var auth *httpsrv.PageAuth
+	if *pageAuth != "" {
+		auth, err = httpsrv.LoadPageAuth(*pageAuth)
+		if err != nil {
+			logger.Error("loading pool page auth", "path", *pageAuth, "err", err)
+			os.Exit(1)
+		}
+		logger.Info("pool page on", "path", "/pool")
+	} else {
+		logger.Info("pool page off (no -pool-page-auth file)")
+	}
+
 	reg := registry.New()
 	st := stats.New()
 
@@ -130,7 +143,7 @@ func main() {
 		return httpsrv.Serve(ctx, *httpAddr, reg, st,
 			func() int64 { return st.PeakHTTPThreads.Load() },
 			func() int64 { return st.PeakUDPThreads.Load() },
-			pl, logger)
+			pl, auth, logger)
 	})
 	run("purge", func() error {
 		t := time.NewTicker(purgeInterval)

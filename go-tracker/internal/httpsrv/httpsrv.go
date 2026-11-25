@@ -7,8 +7,9 @@
 // </PRE></BODY></HTML> footer regardless of game count.
 //
 // The only requests answered differently are GET /pool and GET /pool.json,
-// the bot pool page (see pool.go). Every other request gets the legacy
-// output, whatever its path.
+// the bot pool page (see pool.go), and only when the tracker has a page
+// password (-pool-page-auth). Every other request gets the legacy output,
+// whatever its path.
 package httpsrv
 
 import (
@@ -34,9 +35,10 @@ const headerLiteral = "HTTP/1.1 200 OK\nContent-Type: text/html\n\n" +
 	"This is an html output of the game list<BR><BR>\r\n"
 
 // Serve listens on addr (typically ":50005") and returns when ctx is
-// cancelled. pv supplies the /pool page; nil leaves the page out, and
-// /pool then gets the legacy output like any other path.
-func Serve(ctx context.Context, addr string, reg *registry.Registry, st *stats.Counters, peakHTTP func() int64, peakUDP func() int64, pv PoolSource, logger *slog.Logger) error {
+// cancelled. pv supplies the /pool page and auth its user name and
+// password. The page is served only when both are set; otherwise /pool
+// gets the legacy output like any other path.
+func Serve(ctx context.Context, addr string, reg *registry.Registry, st *stats.Counters, peakHTTP func() int64, peakUDP func() int64, pv PoolSource, auth *PageAuth, logger *slog.Logger) error {
 	lc := net.ListenConfig{}
 	ln, err := lc.Listen(ctx, "tcp4", addr)
 	if err != nil {
@@ -62,11 +64,11 @@ func Serve(ctx context.Context, addr string, reg *registry.Registry, st *stats.C
 			continue
 		}
 		st.IncHTTP()
-		go handleConn(conn, reg, st, peakHTTP, peakUDP, pv, logger)
+		go handleConn(conn, reg, st, peakHTTP, peakUDP, pv, auth, logger)
 	}
 }
 
-func handleConn(conn net.Conn, reg *registry.Registry, st *stats.Counters, peakHTTP func() int64, peakUDP func() int64, pv PoolSource, logger *slog.Logger) {
+func handleConn(conn net.Conn, reg *registry.Registry, st *stats.Counters, peakHTTP func() int64, peakUDP func() int64, pv PoolSource, auth *PageAuth, logger *slog.Logger) {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(30 * time.Second))
 
@@ -77,11 +79,9 @@ func handleConn(conn net.Conn, reg *registry.Registry, st *stats.Counters, peakH
 	// bytes some clients buffer separately.
 	req := drainRequest(conn)
 
-	if pv != nil {
+	if pv != nil && auth != nil {
 		if page, ok := poolPage(req); ok {
-			if err := WritePoolResponse(conn, page, pv.Snapshot(time.Now())); err != nil {
-				logger.Debug("http write", "err", err, "remote", conn.RemoteAddr().String())
-			}
+			servePoolPage(conn, req, page, pv, auth, logger)
 			return
 		}
 	}

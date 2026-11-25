@@ -753,3 +753,74 @@ func newClientNoCounter(t *testing.T, p *Pool, i int) *client {
 }
 
 var _ io.Reader = (*countingRand)(nil)
+
+func TestHelloRateLimitTableFull(t *testing.T) {
+	p := newTestPool(t, nil)
+	p.helloCap = 2
+	hello := EncodeHello(Hello{Version: 1, Role: 1, KeyID: 1})
+	a := netip.MustParseAddrPort("192.0.2.1:1000")
+	b := netip.MustParseAddrPort("192.0.2.2:1000")
+	for i := 0; i < 4; i++ {
+		p.Handle(hello, a, fxTime)
+	}
+	p.Handle(hello, b, fxTime)
+	// The table is full. A new address is still answered, every time,
+	// and is not recorded.
+	c := netip.MustParseAddrPort("192.0.2.3:1000")
+	for i := 0; i < 6; i++ {
+		if out := p.Handle(hello, c, fxTime); len(out) != 1 || out[0].Data[2] != OpChallenge {
+			t.Fatalf("HELLO %d from a new address with the table full: %x", i, out)
+		}
+	}
+	p.mu.Lock()
+	n := len(p.hellos)
+	p.mu.Unlock()
+	if n != 2 {
+		t.Errorf("table holds %d addresses, want 2", n)
+	}
+	// An address already in the table keeps its limit.
+	if out := p.Handle(hello, a, fxTime); len(out) != 0 {
+		t.Error("fifth HELLO from a known address answered with the table full")
+	}
+	// Once old entries are purged there is room again and the limit applies.
+	p.Purge(fxTime.Add(HelloWindow))
+	for i := 0; i < 4; i++ {
+		p.Handle(hello, c, fxTime.Add(HelloWindow))
+	}
+	if out := p.Handle(hello, c, fxTime.Add(HelloWindow)); len(out) != 0 {
+		t.Error("limit not applied after the table had room")
+	}
+}
+
+func TestReplacementNeedsSameRole(t *testing.T) {
+	p := newTestPool(t, func(c *Config) { c.MaxHosts = 1 })
+	h := newClient(t, p, RoleHost, "192.0.2.1:1000", hostBody(1, "h"))
+	h.read(h.register(fxTime))
+	s := newClient(t, p, RoleServer, "192.0.2.2:2000", serverBody(1, "s", 0))
+	s.register(fxTime)
+
+	// A host REGISTER that carries the server's instance id is refused
+	// without an answer and does not replace the server.
+	d := fxHostDetails
+	d.InstanceID = [8]byte{0x80, 1} // serverBody(1, ...) uses this instance id
+	h2 := newClient(t, p, RoleHost, "192.0.2.3:1000", EncodeHostDetails(d))
+	ch, _ := DecodeChallenge(h2.hello(fxTime)[0].Data)
+	h2.tn = ch.TrackerNonce
+	if out := h2.send(h2.registerPacket(), fxTime); len(out) != 0 {
+		t.Errorf("REGISTER with the other role's instance id answered: %x", out)
+	}
+	v := p.Snapshot(fxTime)
+	if len(v.Hosts) != 1 || len(v.Servers) != 1 || v.Counters.Refused[RefusedInstanceRole] != 1 || v.Counters.Replaced != 0 {
+		t.Errorf("hosts %d servers %d counters %+v", len(v.Hosts), len(v.Servers), v.Counters)
+	}
+	// The server session still works.
+	if out := s.serverUpdate(false, nil, fxTime); len(out) != 1 || out[0].Data[2] != OpUpdateAck {
+		t.Errorf("server session after the refused REGISTER: %x", out)
+	}
+	// A server REGISTER with the server's own instance id still replaces it.
+	s2 := newClient(t, p, RoleServer, "192.0.2.2:2001", serverBody(1, "s again", 0))
+	s2.register(fxTime)
+	if v := p.Snapshot(fxTime); len(v.Servers) != 1 || v.Servers[0].Name != "s again" || v.Counters.Replaced != 1 {
+		t.Errorf("servers %+v replaced %d", v.Servers, v.Counters.Replaced)
+	}
+}

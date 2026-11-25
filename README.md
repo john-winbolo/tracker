@@ -70,6 +70,7 @@ go build -o tracker ./cmd/tracker
 | `-pool-keys`   | none     | Bot pool key file (see [Bot pool](#bot-pool)). With no file the pool is off. A file that is given but cannot be read, or holds no valid key, stops the tracker at start. |
 | `-pool-max-hosts`   | `64` | Most Bot Hosts registered in the pool at one time |
 | `-pool-max-servers` | `64` | Most servers registered in the pool at one time |
+| `-pool-page-auth`   | none | File with the user name and password for the `/pool` page (see [Pool page](#pool-page)). Without it the page is not served. A file that is given but missing, unreadable, empty or malformed stops the tracker at start. |
 | `-debug`       | `false`  | Enable debug logging |
 
 Run the tests:
@@ -107,11 +108,22 @@ One `id key` pair per line. The id is a number from 1 to 255; the key is 16 to 6
 1 a-long-random-pool-key-of-16-to-64-bytes
 ```
 
-Keep the file readable only by the tracker's user. Anyone with the key can register as a host or a server.
+Make the file readable only by the tracker's user (`chmod 600`). Anyone with the key can register as a host or a server.
 
 ### Pool page
 
-`http://<server>:50005/pool` shows the registered hosts (name, region, address, build, slots, free slots, free CPU, brains, and the host's row for each server it knows) and servers (name, region, address, build, game state, players, bots and where they run, held bots, whether it wants hosts, brains). A table lists each host and server pair where the builds differ or the host lacks a brain the server uses. The counters show registrations, refused registrations by reason, and sessions ended by time. `/pool.json` gives the same data as JSON.
+The page is served only when the tracker is started with `-pool-page-auth <file>`. Without that flag, `/pool`, `/pool/` and `/pool.json` get the legacy game list output like every other path. The pool itself (the UDP registration) works with or without the page.
+
+The auth file holds one line `user:password`. Blank lines and lines that start with `#` are skipped. The line is split at its first `:`, so the password may contain `:`. Make the file readable only by the tracker's user (`chmod 600`).
+
+```
+# pool page login
+admin:a-long-random-password-used-nowhere-else
+```
+
+The page uses HTTP Basic authentication. Port 50005 is plain HTTP, so the user name and password cross the network unencrypted, and anyone who can read the traffic can read them. Use a long random password that is used nowhere else, or put a reverse proxy with TLS in front of port 50005. Each failed login is logged with the remote address and counted on the page.
+
+With the login, `http://<server>:50005/pool` shows the registered hosts (name, region, address, build, slots, free slots, free CPU, brains, and the host's row for each server it knows) and servers (name, region, address, build, game state, players, bots and where they run, held bots, whether it wants hosts, brains). A table lists each host and server pair where the builds differ or the host lacks a brain the server uses. The counters show registrations, refused registrations by reason, sessions ended by time, and failed logins to the page. `/pool.json` gives the same data as JSON.
 
 Every other path on port 50005 still gets the legacy game list output, byte for byte.
 
@@ -186,6 +198,17 @@ The image's entrypoint is the tracker binary, so any command you set in Compose 
 ```
 
 Then apply it with `docker compose up -d`.
+
+To turn on the bot pool and its page, mount the key file and the auth file read-only and name them with flags:
+
+```yaml
+    command: ["-pool-keys", "/app/pool-keys.txt", "-pool-page-auth", "/app/pool-page-auth.txt"]
+    volumes:
+      - ./pool-keys.txt:/app/pool-keys.txt:ro
+      - ./pool-page-auth.txt:/app/pool-page-auth.txt:ro
+```
+
+The container runs as user id 1000 (`trackeruser`), so that user must be able to read both files: for example `chown 1000 pool-keys.txt pool-page-auth.txt` and `chmod 600 pool-keys.txt pool-page-auth.txt` on the host.
 
 ### Without Compose
 

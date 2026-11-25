@@ -36,8 +36,13 @@ const (
 	DefaultMaxHosts   = 64
 	DefaultMaxServers = 64
 
-	// maxHelloAddrs bounds the rate limit table. When it is full, HELLOs
-	// from addresses not in it are dropped until old entries expire.
+	// maxHelloAddrs bounds the rate limit table. When it is full, a HELLO
+	// from an address not in it is answered without being recorded, so
+	// that address has no limit until the table has room again. This is
+	// safe because the CHALLENGE is smaller than the HELLO and the tracker
+	// keeps no state for it; dropping such HELLOs instead would let a flood
+	// from forged addresses stop every new registration. Addresses already
+	// in the table keep their limit.
 	maxHelloAddrs = 65536
 	// usedNonceLife is how long an accepted (client nonce, tracker nonce)
 	// pair is remembered, so a repeated REGISTER cannot make a second
@@ -56,6 +61,9 @@ const (
 	RefusedRepeated  = "repeated"
 	RefusedMalformed = "malformed"
 	RefusedPoolFull  = "pool_full"
+	// RefusedInstanceRole is a REGISTER whose instance id belongs to a
+	// live session of the other role.
+	RefusedInstanceRole = "instance_role"
 )
 
 // Config sets up a Pool.
@@ -142,6 +150,7 @@ type Pool struct {
 	byInstance map[[8]byte]uint64
 	usedNonces map[[NonceSize + TrackerNonceSize]byte]usedNonce
 	hellos     map[[4]byte][]time.Time
+	helloCap   int // most addresses in hellos; maxHelloAddrs, smaller in tests
 	version    uint32
 	order      uint64
 	counters   Counters
@@ -162,6 +171,7 @@ func New(cfg Config) *Pool {
 		byInstance: make(map[[8]byte]uint64),
 		usedNonces: make(map[[NonceSize + TrackerNonceSize]byte]usedNonce),
 		hellos:     make(map[[4]byte][]time.Time),
+		helloCap:   maxHelloAddrs,
 		version:    1,
 	}
 	p.counters.Refused = make(map[string]uint64)
@@ -265,8 +275,9 @@ func (p *Pool) helloAllowed(a netip.Addr, now time.Time) bool {
 		p.hellos[k] = keep
 		return false
 	}
-	if len(keep) == 0 && len(ts) == 0 && len(p.hellos) >= maxHelloAddrs {
-		return false
+	if _, known := p.hellos[k]; !known && len(p.hellos) >= p.helloCap {
+		// The table is full: answer without recording (see maxHelloAddrs).
+		return true
 	}
 	p.hellos[k] = append(keep, now)
 	return true
@@ -417,6 +428,14 @@ func (p *Pool) handleRegister(b []byte, src netip.AddrPort, now time.Time, out *
 	if id, ok := p.byInstance[s.instance]; ok {
 		old = p.sessions[id]
 	}
+	if old != nil && old.role != r.Role {
+		// Only a session of the same role is replaced. Otherwise a host
+		// could replace a server and take the host count past the cap.
+		p.refuse(RefusedInstanceRole)
+		p.log.Info("pool: registration refused, instance id belongs to a session of the other role",
+			"src", src.String(), "role", roleName(r.Role), "session", hexID(old.id))
+		return
+	}
 	if old == nil {
 		hosts, servers := p.countsLocked()
 		if (r.Role == RoleHost && hosts >= p.maxHosts) || (r.Role == RoleServer && servers >= p.maxServers) {
@@ -440,9 +459,6 @@ func (p *Pool) handleRegister(b []byte, src netip.AddrPort, now time.Time, out *
 	if old != nil {
 		p.removeLocked(old)
 		p.counters.Replaced++
-		if old.role == RoleServer {
-			listChanged = true
-		}
 		p.log.Info("pool: session replaced by a new registration",
 			"old_session", hexID(old.id), "session", hexID(s.id), "role", roleName(s.role))
 	}

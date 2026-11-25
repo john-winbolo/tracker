@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"log/slog"
+	"net"
 	"strings"
 	"time"
 
@@ -48,6 +50,25 @@ func poolPage(req []byte) (string, bool) {
 		return pagePoolJSON, true
 	}
 	return "", false
+}
+
+// servePoolPage answers a request for the pool page: 401 without the right
+// credentials, else the page. A failed login is logged with the remote
+// address; the credentials sent are never logged.
+func servePoolPage(conn net.Conn, req []byte, page string, pv PoolSource, auth *PageAuth, logger *slog.Logger) {
+	remote := conn.RemoteAddr().String()
+	if !auth.checkRequest(req) {
+		logger.Info("pool page: failed login", "remote", remote, "failures", auth.Failures())
+		if _, err := io.WriteString(conn, unauthorized()); err != nil {
+			logger.Debug("http write", "err", err, "remote", remote)
+		}
+		return
+	}
+	v := pv.Snapshot(time.Now())
+	v.Counters.PageLoginFailures = auth.Failures()
+	if err := WritePoolResponse(conn, page, v); err != nil {
+		logger.Debug("http write", "err", err, "remote", remote)
+	}
 }
 
 // WritePoolResponse writes a full HTTP response for the pool page. Unlike
@@ -148,6 +169,7 @@ th, td { border: 1px solid #999; padding: 2px 6px; text-align: left; vertical-al
 <tr><td>Session packets with a wrong MAC</td><td>{{.Counters.SessionBadMAC}}</td></tr>
 <tr><td>Session packets with an old sequence number</td><td>{{.Counters.OldSequence}}</td></tr>
 <tr><td>Session packets for an unknown session</td><td>{{.Counters.UnknownID}}</td></tr>
+<tr><td>Failed logins to this page</td><td>{{.Counters.PageLoginFailures}}</td></tr>
 </table>
 </body></html>
 `))
