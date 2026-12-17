@@ -103,7 +103,7 @@ func poolWithHostAndServer(t *testing.T) *pool.Pool {
 			{Family: 4, Addr: [4]byte{192, 0, 2, 2}, Port: 27500, State: pool.RowAnnouncing, PingMS: pool.PingUnknown},
 		}})}, hkey[:]), netip.MustParseAddrPort("192.0.2.1:1000"), now)
 	p.Handle(pool.EncodeSession(pool.SessionPacket{Op: pool.OpUpdate, Version: 1, SessionID: sid, Seq: 1,
-		Body: pool.EncodeServerUpdate(pool.ServerUpdate{State: pool.StateRunning, Humans: 2, Bots: 3, WantsHosts: true,
+		Body: pool.EncodeServerUpdate(pool.ServerUpdate{State: pool.StateRunning, Humans: 2, Bots: 3, BotsLocal: 3, OwnSlots: 1, WantsHosts: true,
 			Brains: []pool.HostBrain{{Name: "GoalHunter", Version: 1}, {Name: "Roost", Version: 2}}})}, skey[:]),
 		netip.MustParseAddrPort("192.0.2.2:27500"), now)
 	return p
@@ -317,6 +317,7 @@ func TestPoolHTML(t *testing.T) {
 		"Server One",
 		"192.0.2.2:27500 (Server One): announcing, seats 0, ping -",
 		"host has no installed copy of Roost 0000000000000002",
+		"<td><span class=\"mark\">2</span> since ", // bots over the slots
 		"<tr><td>Registrations</td><td>2</td></tr>",
 		"<tr><td>Failed logins to this page</td><td>0</td></tr>",
 	} {

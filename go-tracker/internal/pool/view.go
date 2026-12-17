@@ -84,6 +84,8 @@ type ServerView struct {
 	BotsPlayers int         `json:"bots_on_players"`
 	BotsHeld    int         `json:"bots_held"`
 	OwnSlots    int         `json:"own_slots"`
+	OverSlots   int         `json:"bots_over_slots"`  // bots on the server past its own slots: no Bot Host took them
+	OverSince   *time.Time  `json:"over_slots_since"` // when that began; null while it is 0
 	WantsHosts  bool        `json:"wants_hosts"`
 	Brains      []BrainView `json:"brains"`
 	Registered  time.Time   `json:"registered"`
@@ -327,6 +329,11 @@ func serverView(s *session) ServerView {
 		sv.BotsPlayers = int(u.BotsPlayers)
 		sv.BotsHeld = int(u.BotsHeld)
 		sv.OwnSlots = int(u.OwnSlots)
+		sv.OverSlots = u.BotsOverSlots()
+		if !s.overSince.IsZero() {
+			since := s.overSince
+			sv.OverSince = &since
+		}
 		sv.WantsHosts = u.WantsHosts
 		for _, br := range u.Brains {
 			sv.Brains = append(sv.Brains, BrainView{Name: br.Name, Version: fmt.Sprintf("%016x", br.Version)})
