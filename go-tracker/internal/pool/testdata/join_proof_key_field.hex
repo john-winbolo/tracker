@@ -1,0 +1,8 @@
+# key field of the join packet (not a packet): HMAC-SHA256 of join_proof_input as 64 lower-case hex characters
+# pool key "winbolo-pool-test-key-0001" (key id 1)
+# cookie a0a1a2a3a4a5a6a7a8a9aaabacadaeaf, slots 3, name "vps-london", listen port 27600
+# 64 bytes
+37 61 38 30 37 63 38 36 66 34 66 31 30 62 33 63
+65 34 34 65 33 36 35 31 31 34 35 36 64 33 34 64
+38 34 33 31 64 38 63 30 64 35 63 36 30 66 39 36
+63 64 36 66 30 65 34 37 32 33 64 66 64 31 64 38

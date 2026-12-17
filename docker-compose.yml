@@ -15,3 +15,10 @@ services:
       - "50001:50001/tcp"
       # HTTP interface
       - "50005:50005/tcp"
+    environment:
+      # Bot pool keys and pool page login. Each is passed to the container
+      # only when it is set in the shell or in a .env file next to this
+      # file. Use only letters, digits, - and _ in the keys and the password.
+      # See "Environment variables" in README.md.
+      - TRACKER_POOL_KEYS
+      - TRACKER_POOL_PAGE_AUTH

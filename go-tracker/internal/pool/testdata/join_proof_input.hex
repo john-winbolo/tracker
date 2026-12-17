@@ -1,0 +1,8 @@
+# HMAC input of the join proof (not a packet): WBPJ, cookie 16, slots 1, host name 32, listen port 2
+# pool key "winbolo-pool-test-key-0001" (key id 1)
+# cookie a0a1a2a3a4a5a6a7a8a9aaabacadaeaf, slots 3, name "vps-london", listen port 27600
+# 55 bytes
+57 42 50 4a a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 aa ab
+ac ad ae af 03 76 70 73 2d 6c 6f 6e 64 6f 6e 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 6b d0

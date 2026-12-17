@@ -5,6 +5,11 @@
 // scrapes this — including the trailing NUL after the header (which the C
 // tracker emits via sizeof on a string literal) and the unconditional
 // </PRE></BODY></HTML> footer regardless of game count.
+//
+// The only requests answered differently are GET /pool and GET /pool.json,
+// the bot pool page (see pool.go), and only when the tracker has a page
+// password (-pool-page-auth). Every other request gets the legacy output,
+// whatever its path.
 package httpsrv
 
 import (
@@ -30,8 +35,10 @@ const headerLiteral = "HTTP/1.1 200 OK\nContent-Type: text/html\n\n" +
 	"This is an html output of the game list<BR><BR>\r\n"
 
 // Serve listens on addr (typically ":50005") and returns when ctx is
-// cancelled.
-func Serve(ctx context.Context, addr string, reg *registry.Registry, st *stats.Counters, peakHTTP func() int64, peakUDP func() int64, logger *slog.Logger) error {
+// cancelled. pv supplies the /pool page and auth its user name and
+// password. The page is served only when both are set; otherwise /pool
+// gets the legacy output like any other path.
+func Serve(ctx context.Context, addr string, reg *registry.Registry, st *stats.Counters, peakHTTP func() int64, peakUDP func() int64, pv PoolSource, auth *PageAuth, logger *slog.Logger) error {
 	lc := net.ListenConfig{}
 	ln, err := lc.Listen(ctx, "tcp4", addr)
 	if err != nil {
@@ -56,12 +63,11 @@ func Serve(ctx context.Context, addr string, reg *registry.Registry, st *stats.C
 			}
 			continue
 		}
-		st.IncHTTP()
-		go handleConn(conn, reg, st, peakHTTP, peakUDP, logger)
+		go handleConn(conn, reg, st, peakHTTP, peakUDP, pv, auth, logger)
 	}
 }
 
-func handleConn(conn net.Conn, reg *registry.Registry, st *stats.Counters, peakHTTP func() int64, peakUDP func() int64, logger *slog.Logger) {
+func handleConn(conn net.Conn, reg *registry.Registry, st *stats.Counters, peakHTTP func() int64, peakUDP func() int64, pv PoolSource, auth *PageAuth, logger *slog.Logger) {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(30 * time.Second))
 
@@ -70,27 +76,52 @@ func handleConn(conn net.Conn, reg *registry.Registry, st *stats.Counters, peakH
 	// sniffs for "GET"/"get" and otherwise ignores the request. We still
 	// drain so the response we send isn't interleaved with leftover request
 	// bytes some clients buffer separately.
-	drainRequest(conn)
+	req := drainRequest(conn)
 
+	if pv != nil && auth != nil {
+		if page, ok := poolPage(req); ok {
+			servePoolPage(conn, req, page, pv, auth, logger)
+			return
+		}
+	}
+
+	// Counted here, after the pool page test, so that only legacy requests
+	// are in the number the legacy output shows. The request is in its own
+	// count, as it always was.
+	st.IncHTTP()
 	if err := WriteResponse(conn, reg, st, peakHTTP(), peakUDP()); err != nil {
 		logger.Debug("http write", "err", err, "remote", conn.RemoteAddr().String())
 	}
 }
 
-func drainRequest(conn net.Conn) {
+// drainRequest reads the request as before and also returns its first
+// bytes (up to maxRequestKeep), so the request line can be read for the
+// /pool page.
+func drainRequest(conn net.Conn) []byte {
 	buf := make([]byte, 4096)
+	var kept []byte
 	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	for {
 		n, err := conn.Read(buf)
+		if n > 0 && len(kept) < maxRequestKeep {
+			room := maxRequestKeep - len(kept)
+			if room > n {
+				room = n
+			}
+			kept = append(kept, buf[:room]...)
+		}
 		if err != nil || n == 0 {
-			return
+			return kept
 		}
 		// HTTP request ends with \r\n\r\n (or \n\n).
 		if bytesEndOfHeaders(buf[:n]) {
-			return
+			return kept
 		}
 	}
 }
+
+// maxRequestKeep is how many request bytes drainRequest keeps.
+const maxRequestKeep = 4096
 
 func bytesEndOfHeaders(b []byte) bool {
 	s := string(b)
