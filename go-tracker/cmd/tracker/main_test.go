@@ -142,6 +142,8 @@ func TestStartRefused(t *testing.T) {
 		{"login twice", []string{authEnv}, []string{"-pool-page-auth", authFile}, "not both"},
 		{"malformed keys", []string{envPoolKeys + "=1=short"}, nil, "got 5"},
 		{"malformed login", []string{envPoolPageAuth + "=" + testPass}, nil, "user:password"},
+		{"malformed address list", []string{envPoolPageAllow + "=203.0.113.5,example.org"}, nil, "entry 2"},
+		{"address list of every address", []string{envPoolPageAllow + "=0.0.0.0/0"}, nil, "every address"},
 		{"missing key file", nil, []string{"-pool-keys", keyFile + ".missing"}, "loading pool keys"},
 		{"missing login file", nil, []string{"-pool-page-auth", authFile + ".missing"}, "loading pool page login"},
 		{"no hosts allowed", nil, []string{"-pool-max-hosts", "0"}, "at least 1"},
@@ -180,11 +182,15 @@ func TestStart(t *testing.T) {
 		want []string
 	}{
 		{"nothing set", nil, nil, []string{"bot pool off", "pool page off"}},
-		{"empty variables", []string{envPoolKeys + "=", envPoolPageAuth + "="}, nil, []string{"bot pool off", "pool page off"}},
+		{"empty variables", []string{envPoolKeys + "=", envPoolPageAuth + "=", envPoolPageAllow + "="}, nil, []string{"bot pool off", "pool page off"}},
 		{"environment", []string{envPoolKeys + "=1=" + testKey, envPoolPageAuth + "=admin:" + testPass}, nil,
 			[]string{"bot pool on", "keys=1", "from=" + envPoolKeys, "pool page on", "from=" + envPoolPageAuth}},
 		{"files", nil, []string{"-pool-keys", keyFile, "-pool-page-auth", authFile},
 			[]string{"bot pool on", "keys=2", "from=-pool-keys", "pool page on", "from=-pool-page-auth"}},
+		{"login and address list", []string{envPoolPageAuth + "=admin:" + testPass, envPoolPageAllow + "=203.0.113.5, 198.51.100.0/24"}, nil,
+			[]string{"from=" + envPoolPageAuth, "no login needed", "addresses=203.0.113.5,198.51.100.0/24"}},
+		{"address list with no login", []string{envPoolPageAllow + "=203.0.113.5"}, nil,
+			[]string{"pool page on for the addresses that need no login only", "addresses=203.0.113.5"}},
 		{"an empty variable next to a file", []string{envPoolKeys + "="}, []string{"-pool-keys", keyFile},
 			[]string{"bot pool on", "from=-pool-keys", "pool page off"}},
 	}

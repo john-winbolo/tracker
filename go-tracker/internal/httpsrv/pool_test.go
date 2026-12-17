@@ -42,11 +42,17 @@ func request(t *testing.T, req string, reg *registry.Registry, st *stats.Counter
 // requestFrom is request from the remote address addr.
 func requestFrom(t *testing.T, addr, req string, reg *registry.Registry, st *stats.Counters, pv PoolSource, auth *PageAuth) []byte {
 	t.Helper()
+	return requestAllow(t, addr, req, reg, st, pv, auth, nil)
+}
+
+// requestAllow is requestFrom with a list of addresses that need no login.
+func requestAllow(t *testing.T, addr, req string, reg *registry.Registry, st *stats.Counters, pv PoolSource, auth *PageAuth, allow AllowList) []byte {
+	t.Helper()
 	pipe, cli := net.Pipe()
 	srv := remoteConn{pipe, net.TCPAddrFromAddrPort(netip.MustParseAddrPort(addr))}
 	done := make(chan struct{})
 	go func() {
-		handleConn(srv, reg, st, func() int64 { return 3 }, func() int64 { return 4 }, pv, auth, slog.Default())
+		handleConn(srv, reg, st, func() int64 { return 3 }, func() int64 { return 4 }, pv, auth, allow, slog.Default())
 		close(done)
 	}()
 	if _, err := io.WriteString(cli, req); err != nil {

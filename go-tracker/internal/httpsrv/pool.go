@@ -52,26 +52,37 @@ func poolPage(req []byte) (string, bool) {
 	return "", false
 }
 
-// servePoolPage answers a request for the pool page: 401 without the right
-// credentials, 429 from an address with too many wrong logins, else the
-// page. A wrong login is logged with the remote address; the credentials
-// sent are never logged. A request with no credentials is not logged.
-func servePoolPage(conn net.Conn, req []byte, page string, pv PoolSource, auth *PageAuth, logger *slog.Logger) {
+// remoteIP is the address conn comes from, without the port.
+func remoteIP(conn net.Conn) string {
 	remote := conn.RemoteAddr().String()
-	addr := remote
 	if h, _, err := net.SplitHostPort(remote); err == nil {
-		addr = h
+		return h
 	}
+	return remote
+}
+
+// servePoolPage answers a request for the pool page. allowed says that the
+// address needs no login: it gets the page whatever credentials it sends,
+// and they are not checked or counted. Any other address gets 401 without
+// the right credentials and 429 after too many wrong logins; auth must not
+// be nil then. A wrong login is logged with the remote address; the
+// credentials sent are never logged. A request with no credentials is not
+// logged.
+func servePoolPage(conn net.Conn, req []byte, page string, pv PoolSource, auth *PageAuth, allowed bool, logger *slog.Logger) {
+	remote := conn.RemoteAddr().String()
 	refusal := ""
-	switch auth.checkRequest(req, addr, time.Now()) {
-	case loginNone:
-		refusal = unauthorized()
-	case loginWrong:
-		logger.Info("pool page: failed login", "remote", remote, "failures", auth.Failures())
-		refusal = unauthorized()
-	case loginRefused:
-		logger.Debug("pool page: address refused after too many wrong logins", "remote", remote)
-		refusal = tooManyTries()
+	if !allowed {
+		addr := remoteIP(conn)
+		switch auth.checkRequest(req, addr, time.Now()) {
+		case loginNone:
+			refusal = unauthorized(addr)
+		case loginWrong:
+			logger.Info("pool page: failed login", "remote", remote, "failures", auth.Failures())
+			refusal = unauthorized(addr)
+		case loginRefused:
+			logger.Debug("pool page: address refused after too many wrong logins", "remote", remote)
+			refusal = tooManyTries()
+		}
 	}
 	if refusal != "" {
 		if _, err := io.WriteString(conn, refusal); err != nil {
@@ -80,7 +91,9 @@ func servePoolPage(conn net.Conn, req []byte, page string, pv PoolSource, auth *
 		return
 	}
 	v := pv.Snapshot(time.Now())
-	v.Counters.PageLoginFailures = auth.Failures()
+	if auth != nil {
+		v.Counters.PageLoginFailures = auth.Failures()
+	}
 	if err := WritePoolResponse(conn, page, v); err != nil {
 		logger.Debug("http write", "err", err, "remote", remote)
 	}

@@ -70,7 +70,7 @@ go build -o tracker ./cmd/tracker
 | `-pool-keys`   | none     | Bot pool key file (see [Bot pool](#bot-pool)). With no file the pool is off. A file that is given but cannot be read, or holds no valid key, stops the tracker at start. |
 | `-pool-max-hosts`   | `64` | Most Bot Hosts registered in the pool at one time |
 | `-pool-max-servers` | `64` | Most servers registered in the pool at one time. The list sent to the hosts holds 16; the tracker logs when there are more, and the pool page shows which ones are left out. |
-| `-pool-page-auth`   | none | File with the user name and password for the `/pool` page (see [Pool page](#pool-page)). Without it the page is not served. A file that is given but missing, unreadable, empty or malformed stops the tracker at start. |
+| `-pool-page-auth`   | none | File with the user name and password for the `/pool` page (see [Pool page](#pool-page)). Without it or `TRACKER_POOL_PAGE_AUTH`, only the addresses in `TRACKER_POOL_PAGE_ALLOW` get the page. A file that is given but missing, unreadable, empty or malformed stops the tracker at start. |
 | `-debug`       | `false`  | Enable debug logging |
 
 Run the tests:
@@ -118,7 +118,7 @@ openssl rand -hex 24
 
 ### Pool page
 
-The page is served only when the tracker has a login for it, from `-pool-page-auth <file>` or from `TRACKER_POOL_PAGE_AUTH`. Without one, `/pool`, `/pool/` and `/pool.json` get the legacy game list output like every other path. The pool itself (the UDP registration) works with or without the page.
+The page is served only when the tracker has a login for it, from `-pool-page-auth <file>` or from `TRACKER_POOL_PAGE_AUTH`, or a list of addresses that need no login (see [Addresses that need no login](#addresses-that-need-no-login)). With neither, `/pool`, `/pool/` and `/pool.json` get the legacy game list output like every other path. The pool itself (the UDP registration) works with or without the page.
 
 The auth file holds one line `user:password`. Blank lines and lines that start with `#` are skipped. The line is split at its first `:`, so the password may contain `:`. Make the file readable only by the tracker's user (`chmod 600`).
 
@@ -135,6 +135,20 @@ With the login, `http://<server>:50005/pool` shows the registered hosts (name, r
 
 Every other path on port 50005 still gets the legacy game list output, byte for byte.
 
+#### Addresses that need no login
+
+`TRACKER_POOL_PAGE_ALLOW` lists the addresses that get `/pool` and `/pool.json` with no user name and password, for example a reporting system that reads the JSON. Entries are IPv4 addresses or ranges, split by commas:
+
+```
+TRACKER_POOL_PAGE_ALLOW=203.0.113.5,198.51.100.0/24
+```
+
+- Every other address still needs the login. If the tracker has no login, every other address gets the legacy game list output.
+- Host names and IPv6 addresses cannot be used: port 50005 takes IPv4 only. A malformed entry, or a range that holds every address, stops the tracker at start.
+- The address is the one the connection comes from. Headers such as `X-Forwarded-For` are not read.
+- To see which address the tracker sees, run `curl http://<server>:50005/pool.json` on the other computer. The 401 answer names it.
+- **Do not list an address that other visitors share.** Behind a reverse proxy every visitor has the proxy's address. Some Docker setups do the same with the Docker network's own address, such as `172.17.0.1`. Listing such an address opens the page to everyone.
+
 ### A WinBolo server on the tracker's computer
 
 A WinBolo server or Bot Host that runs on the same computer as the tracker must be given the tracker's public name or address (`-botpool tracker.example.org`), not `127.0.0.1` or `localhost`. The tracker lists a server at the address its packets come from. With `127.0.0.1` that is a local or Docker address, which the Bot Hosts on other computers cannot reach. Check the address shown for the server on the pool page.
@@ -147,12 +161,13 @@ The pool keys and the page login can also be given in environment variables, so 
 |----------|-----------|------|
 | `TRACKER_POOL_KEYS` | `-pool-keys` is not given | `id=key` entries split by commas: `1=a-long-random-pool-key` or `1=first-key,2=second-key` |
 | `TRACKER_POOL_PAGE_AUTH` | `-pool-page-auth` is not given | `user:password` |
+| `TRACKER_POOL_PAGE_ALLOW` | always; it has no flag | IPv4 addresses and ranges split by commas: `203.0.113.5,198.51.100.0/24` |
 
 - The id, key and login rules are the same as for the files. A key given this way cannot contain a comma or a space; a key that has one must go in a key file.
 - A variable that is set but malformed stops the tracker at start. An error message names the entry number and never repeats a key or a password.
 - In a `.env` file, use only the letters A–Z and a–z, digits, `-` and `_` in keys, user names and passwords. Compose replaces text after a `$` in a value, and takes a `#` after a space as the start of a comment.
 - Giving both the flag and the variable for the same thing stops the tracker at start.
-- An unset or empty variable is the same as no flag: the pool is off, or the page is not served.
+- An unset or empty variable is the same as no flag: the pool is off, the page is not served, or no address is let in without the login.
 
 Anyone who can run `docker inspect` on the container, or read the file the variables come from, can read these values.
 
