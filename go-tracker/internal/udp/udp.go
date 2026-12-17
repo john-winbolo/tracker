@@ -9,7 +9,7 @@
 //   - 8-byte WBKA NAT keepalive carrying a game token
 //   - 8-byte PunchProbeRequest (STUN-style host self-probe)
 //   - 14-byte PunchRequest (joiner asking tracker to nudge a host)
-//   - bot pool packets: 'W', 'B', opcode 160 to 179 (see package pool)
+//   - bot pool packets: 'W', 'B', opcode 246 to 254 (see package pool)
 package udp
 
 import (

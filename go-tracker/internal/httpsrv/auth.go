@@ -13,17 +13,51 @@ import (
 	"io"
 	"os"
 	"strings"
-	"sync/atomic"
+	"sync"
+	"time"
 )
 
-// PageAuth holds the user name and password for the /pool page, and counts
-// failed logins. Only SHA-256 hashes of the two are kept, so a check takes
+// Limits on wrong logins to the pool page, by remote address.
+const (
+	// maxLoginTries wrong logins from one address refuse that address for
+	// loginRefuseTime. Wrong logins are forgotten after the same time with
+	// no further one.
+	maxLoginTries   = 5
+	loginRefuseTime = time.Minute
+	// maxLoginAddrs bounds the table of addresses. When it is full the
+	// address whose last wrong login is the oldest is dropped.
+	maxLoginAddrs = 1024
+)
+
+// PageAuth holds the user name and password for the /pool page, counts
+// failed logins, and refuses an address for a time after too many of them.
+// It is used for the pool page only, so a refused address still gets the
+// legacy output. Only SHA-256 hashes of the two are kept, so a check takes
 // the same time whatever the length of what was sent.
 type PageAuth struct {
 	userHash [sha256.Size]byte
 	passHash [sha256.Size]byte
-	failures atomic.Uint64
+
+	mu       sync.Mutex
+	failures uint64
+	tries    map[string]loginTries // by remote address, without the port
 }
+
+// loginTries is the wrong logins from one address.
+type loginTries struct {
+	count int
+	last  time.Time
+}
+
+// loginResult is what checkRequest found.
+type loginResult int
+
+const (
+	loginOK      loginResult = iota
+	loginNone                // no Authorization header: the first request of a browser
+	loginWrong               // credentials that are wrong or cannot be read
+	loginRefused             // too many wrong logins from this address
+)
 
 // LoadPageAuth reads an auth file; see ParsePageAuth.
 func LoadPageAuth(path string) (*PageAuth, error) {
@@ -86,23 +120,75 @@ func (a *PageAuth) Check(user, pass string) bool {
 }
 
 // Failures returns the number of failed logins since start.
-func (a *PageAuth) Failures() uint64 { return a.failures.Load() }
+func (a *PageAuth) Failures() uint64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.failures
+}
 
 // checkRequest reads the Authorization header from the request bytes and
-// checks it. A request with no header, a scheme other than Basic, or text
-// that does not decode counts as a failed login.
-func (a *PageAuth) checkRequest(req []byte) bool {
-	user, pass, ok := basicAuth(req)
-	if ok && a.Check(user, pass) {
-		return true
+// checks it for the address addr. A scheme other than Basic, or text that
+// does not decode, counts as a wrong login. A request with no header does
+// not count: every browser sends one before it asks for the password. An
+// address that is refused stays refused whatever it sends, and what it
+// sends is not counted, so the time does not grow.
+//
+// The whole check is under one lock, so requests sent at the same time get
+// no more tries than requests sent one after another.
+func (a *PageAuth) checkRequest(req []byte, addr string, now time.Time) loginResult {
+	user, pass, present, ok := basicAuth(req)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	t, known := a.tries[addr]
+	if known && now.Sub(t.last) >= loginRefuseTime {
+		delete(a.tries, addr)
+		t, known = loginTries{}, false
 	}
-	a.failures.Add(1)
-	return false
+	switch {
+	case t.count >= maxLoginTries:
+		return loginRefused
+	case !present:
+		return loginNone
+	case ok && a.Check(user, pass):
+		delete(a.tries, addr)
+		return loginOK
+	}
+	a.failures++
+	if !known {
+		a.makeRoomLocked(now)
+	}
+	if a.tries == nil {
+		a.tries = make(map[string]loginTries)
+	}
+	a.tries[addr] = loginTries{count: t.count + 1, last: now}
+	return loginWrong
+}
+
+// makeRoomLocked keeps the table below maxLoginAddrs: it drops the entries
+// that have run out, then the oldest one if the table is still full.
+func (a *PageAuth) makeRoomLocked(now time.Time) {
+	if len(a.tries) < maxLoginAddrs {
+		return
+	}
+	var oldest string
+	var oldestAt time.Time
+	for addr, t := range a.tries {
+		if now.Sub(t.last) >= loginRefuseTime {
+			delete(a.tries, addr)
+		} else if oldestAt.IsZero() || t.last.Before(oldestAt) {
+			oldest, oldestAt = addr, t.last
+		}
+	}
+	if len(a.tries) >= maxLoginAddrs {
+		delete(a.tries, oldest)
+	}
 }
 
 // basicAuth finds the Authorization header (name in any case) in the
-// request bytes and decodes its Basic credentials.
-func basicAuth(req []byte) (user, pass string, ok bool) {
+// request bytes and decodes its Basic credentials. present is false when
+// there is no such header, ok is false when it cannot be read.
+func basicAuth(req []byte) (user, pass string, present, ok bool) {
 	lines := bytes.Split(req, []byte("\n"))
 	for _, l := range lines[1:] {
 		l = bytes.TrimRight(l, "\r")
@@ -115,15 +201,16 @@ func basicAuth(req []byte) (user, pass string, ok bool) {
 		}
 		scheme, cred, found := strings.Cut(strings.TrimSpace(string(value)), " ")
 		if !found || !strings.EqualFold(scheme, "Basic") {
-			return "", "", false
+			return "", "", true, false
 		}
 		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(cred))
 		if err != nil {
-			return "", "", false
+			return "", "", true, false
 		}
-		return strings.Cut(string(raw), ":")
+		user, pass, ok = strings.Cut(string(raw), ":")
+		return user, pass, true, ok
 	}
-	return "", "", false
+	return "", "", false, false
 }
 
 // unauthorized is the response to a request for the pool page without the
@@ -133,4 +220,13 @@ func unauthorized() string {
 	return fmt.Sprintf("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"WinBolo bot pool\"\r\n"+
 		"Content-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nCache-Control: no-cache\r\n"+
 		"Connection: close\r\n\r\n%s", len(body), body)
+}
+
+// tooManyTries is the response to every request for the pool page from an
+// address that is refused.
+func tooManyTries() string {
+	const body = "429 Too Many Requests: too many wrong logins from this address. Try again in a minute.\n"
+	return fmt.Sprintf("HTTP/1.1 429 Too Many Requests\r\nRetry-After: %d\r\n"+
+		"Content-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nCache-Control: no-cache\r\n"+
+		"Connection: close\r\n\r\n%s", int(loginRefuseTime/time.Second), len(body), body)
 }

@@ -7,6 +7,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"reflect"
 	"testing"
 )
@@ -26,11 +27,12 @@ func TestIsPoolPacket(t *testing.T) {
 		b    []byte
 		want bool
 	}{
-		{[]byte{'W', 'B', 160, 1}, true},
-		{[]byte{'W', 'B', 179, 0}, true},
-		{[]byte{'W', 'B', 159, 1}, false},
-		{[]byte{'W', 'B', 180, 1}, false},
-		{[]byte{'W', 'B', 160}, false},
+		{[]byte{'W', 'B', 246, 1}, true},
+		{[]byte{'W', 'B', 254, 0}, true},
+		{[]byte{'W', 'B', 255, 0}, false},
+		{[]byte{'W', 'B', 245, 1}, false},
+		{[]byte{'W', 'B', 160, 1}, false},
+		{[]byte{'W', 'B', 246}, false},
 		{[]byte{'W', 'B', 'K', 'A'}, false},
 		{[]byte{'W', 'B', 156, 0, 0, 0, 0, 0}, false},
 		{[]byte{'B', 'o', 'l', 'o'}, false},
@@ -47,7 +49,7 @@ func TestHelloFixture(t *testing.T) {
 	if len(b) != 32 {
 		t.Fatalf("len = %d, want 32", len(b))
 	}
-	if !bytes.Equal(b[0:4], []byte{'W', 'B', 160, 1}) || b[4] != RoleHost || b[5] != 1 {
+	if !bytes.Equal(b[0:4], []byte{'W', 'B', 246, 1}) || b[4] != RoleHost || b[5] != 1 {
 		t.Errorf("header or role or key id wrong: %x", b[:6])
 	}
 	if !bytes.Equal(b[6:14], fxHostNonce[:]) || !bytes.Equal(b[14:32], make([]byte, 18)) {
@@ -149,9 +151,9 @@ func TestRegisterServerFixture(t *testing.T) {
 	}
 	body := r.Body
 	// instance 8, build 3, proto 1, game port 2, family 1 + address 4,
-	// server nonce 8, flags 1, region, name
+	// server start id 8, flags 1, region, name
 	if binary.BigEndian.Uint16(body[12:14]) != 27500 || body[14] != 0 ||
-		!bytes.Equal(body[15:19], []byte{0, 0, 0, 0}) || !bytes.Equal(body[19:27], fxSrvDetails.ServerNonce[:]) ||
+		!bytes.Equal(body[15:19], []byte{0, 0, 0, 0}) || !bytes.Equal(body[19:27], fxSrvDetails.StartID[:]) ||
 		body[27] != ServerFlagLobby || body[28] != 2 || string(body[29:31]) != "us" {
 		t.Errorf("server details wrong: %x", body)
 	}
@@ -283,10 +285,10 @@ func TestServersFixture(t *testing.T) {
 	if len(body) != 5+24 || binary.BigEndian.Uint32(body[0:4]) != 2 || body[4] != 1 {
 		t.Fatalf("body wrong: %x", body)
 	}
-	// entry: family 1, address 4, game port 2, server nonce 8, flags 1, region 8
+	// entry: family 1, address 4, game port 2, server start id 8, flags 1, region 8
 	e := body[5:]
 	if e[0] != 4 || !bytes.Equal(e[1:5], []byte{198, 51, 100, 20}) || binary.BigEndian.Uint16(e[5:7]) != 27500 ||
-		!bytes.Equal(e[7:15], fxSrvDetails.ServerNonce[:]) || e[15] != 0 ||
+		!bytes.Equal(e[7:15], fxSrvDetails.StartID[:]) || e[15] != 0 ||
 		!bytes.Equal(e[16:24], []byte{'u', 's', 0, 0, 0, 0, 0, 0}) {
 		t.Errorf("entry wrong: %x", e)
 	}
@@ -370,9 +372,45 @@ func TestLargestHostRegister(t *testing.T) {
 		d.Brains = append(d.Brains, HostBrain{Name: string(bytes.Repeat([]byte{'b'}, 64))})
 	}
 	pkt := EncodeRegister(Register{Version: 1, Role: RoleHost, KeyID: 1, Body: EncodeHostDetails(d)}, fxPoolKey)
-	// 32 fixed + 949 body + 16 MAC. The plan says 989; that count leaves
-	// out the 8-byte instance id.
+	// 32 fixed + 949 body + 16 MAC.
 	if len(pkt) != 997 || len(pkt) > MaxPacket {
 		t.Errorf("largest host REGISTER = %d bytes, want 997", len(pkt))
+	}
+}
+
+// TestJoinProof checks the join proof against values worked out outside this
+// package.
+func TestJoinProof(t *testing.T) {
+	const (
+		wantInput = "5742504a" + "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf" + "03" +
+			"7670732d6c6f6e646f6e" + "00000000000000000000000000000000000000000000" + "6bd0"
+		wantField = "7a807c86f4f10b3ce44e36511456d34d8431d8c0d5c60f96cd6f0e4723dfd1d8"
+	)
+	input := readHex(t, "join_proof_input")
+	if len(input) != 55 || hex.EncodeToString(input) != wantInput {
+		t.Errorf("input file %x, want %s", input, wantInput)
+	}
+	if field := readHex(t, "join_proof_key_field"); string(field) != wantField {
+		t.Errorf("key field file %q, want %s", field, wantField)
+	}
+	cookie := [16]byte{0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf}
+	key := []byte("winbolo-pool-test-key-0001")
+	got := JoinProof(key, cookie, 3, "vps-london", 27600)
+	if got != wantField || len(got) != JoinProofSize {
+		t.Errorf("JoinProof = %s, want %s", got, wantField)
+	}
+	// Every input changes the proof.
+	other := cookie
+	other[15]++
+	for _, p := range []string{
+		JoinProof([]byte("winbolo-pool-test-key-0002"), cookie, 3, "vps-london", 27600),
+		JoinProof(key, other, 3, "vps-london", 27600),
+		JoinProof(key, cookie, 4, "vps-london", 27600),
+		JoinProof(key, cookie, 3, "vps-paris", 27600),
+		JoinProof(key, cookie, 3, "vps-london", 27601),
+	} {
+		if p == wantField {
+			t.Error("a changed input gave the same proof")
+		}
 	}
 }

@@ -17,6 +17,8 @@ type View struct {
 	MaxServers  int          `json:"max_servers"`
 	Hosts       []HostView   `json:"hosts"`
 	Servers     []ServerView `json:"servers"`
+	ListSize    int          `json:"list_size"`        // most servers the list sent to hosts can hold
+	NotListed   int          `json:"servers_unlisted"` // servers left out of that list because it is full
 	Marks       []Mark       `json:"marks"`
 	Counters    CounterView  `json:"counters"`
 }
@@ -26,7 +28,8 @@ type View struct {
 type BrainView struct {
 	Name         string `json:"name"`
 	Version      string `json:"version"`
-	MatchesTable *bool  `json:"matches_table,omitempty"` // hosts only
+	Installed    *bool  `json:"installed,omitempty"`     // hosts only; false: in the download cache
+	MatchesTable *bool  `json:"matches_table,omitempty"` // hosts whose build has a shipped table only
 }
 
 // RowView is a host's row for one server.
@@ -68,6 +71,7 @@ type ServerView struct {
 	Region      string      `json:"region"`
 	Address     string      `json:"address"` // the address in the server list, with the game port
 	Source      string      `json:"source"`  // where its pool packets come from
+	Listed      bool        `json:"listed"`  // in the list sent to hosts; false when the list is full
 	Build       string      `json:"build"`
 	LinkProto   int         `json:"link_proto"`
 	Flags       []string    `json:"flags"`
@@ -87,15 +91,15 @@ type ServerView struct {
 }
 
 // Mark is a host and server pair where the host cannot run the server's
-// bots as they are: the builds differ, or the host lacks a brain the
-// server uses.
+// bots as they are: the builds differ, or the server uses a brain the host
+// has no installed copy of and would not download.
 type Mark struct {
 	Host          string   `json:"host"`   // host session id
 	Server        string   `json:"server"` // server session id
 	HostName      string   `json:"host_name"`
 	ServerName    string   `json:"server_name"`
 	BuildsDiffer  bool     `json:"builds_differ"`
-	MissingBrains []string `json:"missing_brains"` // "name version" of each brain the host lacks
+	MissingBrains []string `json:"missing_brains"` // "name version" of each such brain
 }
 
 // CounterView is Counters for JSON.
@@ -127,6 +131,7 @@ func (p *Pool) Snapshot(now time.Time) View {
 		MaxServers:  p.maxServers,
 		Hosts:       []HostView{},
 		Servers:     []ServerView{},
+		ListSize:    MaxServerEntries,
 		Marks:       []Mark{},
 	}
 	c := p.counters
@@ -158,6 +163,11 @@ func (p *Pool) Snapshot(now time.Time) View {
 		}
 	}
 
+	listed := make(map[uint64]bool)
+	for _, s := range listedServers(sessions) {
+		listed[s.id] = true
+	}
+
 	var hosts, servers []*session
 	for _, s := range sessions {
 		if s.role == RoleHost {
@@ -165,7 +175,12 @@ func (p *Pool) Snapshot(now time.Time) View {
 			v.Hosts = append(v.Hosts, hostView(s, serverByAddr))
 		} else {
 			servers = append(servers, s)
-			v.Servers = append(v.Servers, serverView(s))
+			sv := serverView(s)
+			sv.Listed = listed[s.id]
+			if !sv.Listed {
+				v.NotListed++
+			}
+			v.Servers = append(v.Servers, sv)
 		}
 	}
 
@@ -179,6 +194,11 @@ func (p *Pool) Snapshot(now time.Time) View {
 	return v
 }
 
+// markFor compares the builds and the brains of a host and a server. A host
+// that is not official-only downloads what it lacks from a server that sends
+// custom code, so a missing brain is no fault there. In every other case the
+// host must have the brain in its install folder with the same version; a
+// copy in its download cache is not used.
 func markFor(h, sv *session) (Mark, bool) {
 	m := Mark{
 		Host:          hexID(h.id),
@@ -188,11 +208,12 @@ func markFor(h, sv *session) (Mark, bool) {
 		BuildsDiffer:  h.host.Build != sv.server.Build,
 		MissingBrains: []string{},
 	}
-	if sv.srvUpd != nil {
+	downloads := sv.server.Flags&ServerFlagCustomCode != 0 && h.host.Flags&HostFlagOfficialOnly == 0
+	if sv.srvUpd != nil && !downloads {
 		for _, want := range sv.srvUpd.Brains {
 			found := false
 			for _, have := range h.host.Brains {
-				if have.Name == want.Name && have.Version == want.Version {
+				if have.Name == want.Name && have.Version == want.Version && have.Flags&BrainFlagInstalled != 0 {
 					found = true
 					break
 				}
@@ -238,8 +259,13 @@ func hostView(s *session, serverByAddr map[netip.AddrPort]string) HostView {
 		hv.Flags = append(hv.Flags, "may run full-map bots")
 	}
 	for _, br := range d.Brains {
-		match := br.Flags&BrainFlagMatchesTable != 0
-		hv.Brains = append(hv.Brains, BrainView{Name: br.Name, Version: fmt.Sprintf("%016x", br.Version), MatchesTable: &match})
+		installed := br.Flags&BrainFlagInstalled != 0
+		bv := BrainView{Name: br.Name, Version: fmt.Sprintf("%016x", br.Version), Installed: &installed}
+		if br.Flags&BrainFlagHasTable != 0 {
+			match := br.Flags&BrainFlagMatchesTable != 0
+			bv.MatchesTable = &match
+		}
+		hv.Brains = append(hv.Brains, bv)
 	}
 	if u := s.hostUpd; u != nil {
 		hv.FreeSlots = intp(int(u.FreeSlots))

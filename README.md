@@ -34,9 +34,9 @@ Registrations expire if a server doesn't refresh them within 4 minutes 10 second
 - **Byte order.** Most fields are little-endian because the packet is a packed x86 struct. `StartTime` is the exception and is read big-endian. `ServerPort` is big-endian only for WinBolo 1.1.1–1.1.3.
 - **Advertised addresses.** Clients from 1.1.8 onward may advertise a UPnP/NAT-PMP-mapped external address. For older clients, the packet's source address is always used.
 - **Hole-punch packets.** These start with a `"WB"` header, use big-endian fields, and have opcodes 153–157.
-- **Bot pool packets.** These also start with `"WB"`, use opcodes 160–179 and big-endian fields, and carry the pool protocol version in byte 3. The tracker tests for them before it tests the length of a registration packet, so a pool packet of 76 or 111 bytes is never read as an `INFO_PACKET`. See [Bot pool](#bot-pool).
+- **Bot pool packets.** These also start with `"WB"`, use opcodes 246–254 and big-endian fields, and carry the pool protocol version in byte 3. The tracker tests for them before it tests the length of a registration packet, so a pool packet of 76 or 111 bytes is never read as an `INFO_PACKET`. See [Bot pool](#bot-pool).
 
-`go-tracker/internal/proto` is the authoritative reference for the wire format. It contains every encoder and decoder, plus tests.
+`go-tracker/internal/proto` is the authoritative reference for the wire format of everything but the bot pool. It contains every encoder and decoder, plus tests. The bot pool packets are described in [docs/BOT_POOL_PROTOCOL.md](docs/BOT_POOL_PROTOCOL.md).
 
 ## Building and running
 
@@ -66,10 +66,10 @@ go build -o tracker ./cmd/tracker
 | `-tcp`         | `:50000` | TCP listen address (full game list) |
 | `-interesting` | `:50001` | TCP listen address (interesting-games subset) |
 | `-http`        | `:50005` | Web view listen address |
-| `-bans`        | none     | Bans file: one entry per line, matched as a substring of the server's reverse-DNS name (or its IP address if there is no reverse DNS). A missing file is fine. |
+| `-bans`        | none     | Bans file: one entry per line, matched as a substring of the server's reverse-DNS name (or its IP address if there is no reverse DNS). A missing file is fine. The bot pool does not use this list. |
 | `-pool-keys`   | none     | Bot pool key file (see [Bot pool](#bot-pool)). With no file the pool is off. A file that is given but cannot be read, or holds no valid key, stops the tracker at start. |
 | `-pool-max-hosts`   | `64` | Most Bot Hosts registered in the pool at one time |
-| `-pool-max-servers` | `64` | Most servers registered in the pool at one time |
+| `-pool-max-servers` | `64` | Most servers registered in the pool at one time. The list sent to the hosts holds 16; the tracker logs when there are more, and the pool page shows which ones are left out. |
 | `-pool-page-auth`   | none | File with the user name and password for the `/pool` page (see [Pool page](#pool-page)). Without it the page is not served. A file that is given but missing, unreadable, empty or malformed stops the tracker at start. |
 | `-debug`       | `false`  | Enable debug logging |
 
@@ -93,11 +93,11 @@ The C code builds on Linux (epoll, pthreads) and Windows (WSAPoll, Winsock).
 
 ## Bot pool
 
-The bot pool lets WinBolo servers run their bots on Bot Hosts on other computers without a fixed list on either side. Each Bot Host and each server registers with the tracker under a shared pool key, and the tracker sends each host the list of servers in the pool. The tracker carries no bot traffic; once a host has the list, the host and the server talk to each other directly. The protocol is described in `plans/bot-pool.md` in the winbolo repository, and `go-tracker/internal/pool` holds the encoders and decoders.
+The bot pool lets WinBolo servers run their bots on Bot Hosts on other computers without a fixed list on either side. Each Bot Host and each server registers with the tracker under a shared pool key, and the tracker sends each host the list of servers in the pool. The tracker carries no bot traffic; once a host has the list, the host and the server talk to each other directly. The protocol is described in [docs/BOT_POOL_PROTOCOL.md](docs/BOT_POOL_PROTOCOL.md), and `go-tracker/internal/pool` holds the encoders and decoders.
 
-- **Transport.** UDP on port 50000, opcodes 160–168 (169–179 are reserved). A client sends HELLO, answers the tracker's CHALLENGE with a REGISTER that carries a MAC made with the pool key, and gets REGISTERED. After that every packet carries a session id, a sequence number and a MAC made with a session key. Neither side sends the pool key itself.
-- **Sessions.** A client sends an UPDATE every 15 seconds. A session with no valid UPDATE for 60 seconds ends. A new registration with the same instance id replaces the old session. HELLOs are answered at most 4 times in 10 seconds per address.
-- **Pool off.** Without `-pool-keys` the tracker answers every pool packet with error 6 ("the tracker has no pool").
+- **Transport.** UDP on port 50000, opcodes 246–254. A client sends HELLO, answers the tracker's CHALLENGE with a REGISTER that carries a MAC made with the pool key, and gets REGISTERED. After that every packet carries a session id, a sequence number and a MAC made with a session key. Neither side sends the pool key itself.
+- **Sessions.** A client sends an UPDATE every 15 seconds. A session with no valid UPDATE for 60 seconds ends. A new registration replaces the old session of the same program. It also replaces a session of the same kind at the same address and port, so a server or a host that was killed and started again is not listed twice. Two Bot Hosts behind one public address must have different listen ports. HELLOs are answered at most 16 times in 10 seconds per address.
+- **Pool off.** With no pool keys the tracker answers HELLO, REGISTER, UPDATE and BYE with error 6 ("the tracker has no pool") and drops the other pool packets. The HELLO limit applies here too.
 
 ### Key file
 
@@ -110,9 +110,15 @@ One `id key` pair per line. The id is a number from 1 to 255; the key is 16 to 6
 
 Make the file readable only by the tracker's user (`chmod 600`). Anyone with the key can register as a host or a server.
 
+This command makes a random key of 48 characters that can be used in a key file and in `.env`:
+
+```bash
+openssl rand -hex 24
+```
+
 ### Pool page
 
-The page is served only when the tracker is started with `-pool-page-auth <file>`. Without that flag, `/pool`, `/pool/` and `/pool.json` get the legacy game list output like every other path. The pool itself (the UDP registration) works with or without the page.
+The page is served only when the tracker has a login for it, from `-pool-page-auth <file>` or from `TRACKER_POOL_PAGE_AUTH`. Without one, `/pool`, `/pool/` and `/pool.json` get the legacy game list output like every other path. The pool itself (the UDP registration) works with or without the page.
 
 The auth file holds one line `user:password`. Blank lines and lines that start with `#` are skipped. The line is split at its first `:`, so the password may contain `:`. Make the file readable only by the tracker's user (`chmod 600`).
 
@@ -121,11 +127,17 @@ The auth file holds one line `user:password`. Blank lines and lines that start w
 admin:a-long-random-password-used-nowhere-else
 ```
 
-The page uses HTTP Basic authentication. Port 50005 is plain HTTP, so the user name and password cross the network unencrypted, and anyone who can read the traffic can read them. Use a long random password that is used nowhere else, or put a reverse proxy with TLS in front of port 50005. Each failed login is logged with the remote address and counted on the page.
+The page uses HTTP Basic authentication. Port 50005 is plain HTTP, so the user name and password cross the network unencrypted, and anyone who can read the traffic can read them. Use a long random password that is used nowhere else, or put a reverse proxy with TLS in front of port 50005. Each wrong login is logged with the remote address and counted on the page. A request with no login, which every browser sends first, is not.
 
-With the login, `http://<server>:50005/pool` shows the registered hosts (name, region, address, build, slots, free slots, free CPU, brains, and the host's row for each server it knows) and servers (name, region, address, build, game state, players, bots and where they run, held bots, whether it wants hosts, brains). A table lists each host and server pair where the builds differ or the host lacks a brain the server uses. The counters show registrations, refused registrations by reason, sessions ended by time, and failed logins to the page. `/pool.json` gives the same data as JSON.
+After 5 wrong logins from one address, the pool page refuses that address for a minute with status 429, whatever it sends. The legacy output is not affected. Behind a reverse proxy every visitor has the proxy's address, so they share the 5 tries.
+
+With the login, `http://<server>:50005/pool` shows the registered hosts (name, region, address, build, slots, free slots, free CPU, brains, and the host's row for each server it knows) and servers (name, region, address, build, game state, players, bots and where they run, held bots, whether it wants hosts, brains). A table lists each host and server pair where the builds differ, or where the server uses a brain the host has no installed copy of. A host that downloads brains is not listed for a brain it lacks when the server sends custom code (`-bothost-code custom`). The counters show registrations, refused registrations by reason, sessions ended by time, and failed logins to the page. `/pool.json` gives the same data as JSON.
 
 Every other path on port 50005 still gets the legacy game list output, byte for byte.
+
+### A WinBolo server on the tracker's computer
+
+A WinBolo server or Bot Host that runs on the same computer as the tracker must be given the tracker's public name or address (`-botpool tracker.example.org`), not `127.0.0.1` or `localhost`. The tracker lists a server at the address its packets come from. With `127.0.0.1` that is a local or Docker address, which the Bot Hosts on other computers cannot reach. Check the address shown for the server on the pool page.
 
 ### Environment variables
 
@@ -138,6 +150,7 @@ The pool keys and the page login can also be given in environment variables, so 
 
 - The id, key and login rules are the same as for the files. A key given this way cannot contain a comma or a space; a key that has one must go in a key file.
 - A variable that is set but malformed stops the tracker at start. An error message names the entry number and never repeats a key or a password.
+- In a `.env` file, use only the letters A–Z and a–z, digits, `-` and `_` in keys, user names and passwords. Compose replaces text after a `$` in a value, and takes a `#` after a space as the start of a comment.
 - Giving both the flag and the variable for the same thing stops the tracker at start.
 - An unset or empty variable is the same as no flag: the pool is off, or the page is not served.
 
@@ -157,6 +170,7 @@ go-tracker/
   internal/bans/      substring ban list
   internal/stats/     counters shown in the TCP MOTD and on the web view
 tracker/              original C implementation
+docs/                 the bot pool protocol
 ```
 
 ## Deploying
@@ -222,7 +236,9 @@ TRACKER_POOL_KEYS=1=a-long-random-pool-key-of-16-to-64-bytes
 TRACKER_POOL_PAGE_AUTH=admin:a-long-random-password-used-nowhere-else
 ```
 
-`docker-compose.yml` passes both variables to the container when they are set, and Compose reads `.env` by itself. Then run `docker compose up -d`. Keep the file private (`chmod 600 .env`). `.env` is in `.gitignore` and `.dockerignore`, so it is not committed and not copied into the image. Do not put quotes around the values. Without the file, or with a variable left out, the pool or the page stays off.
+`docker-compose.yml` passes both variables to the container when they are set, and Compose reads `.env` by itself. Then run `docker compose up -d`. Keep the file private (`chmod 600 .env`). `.env` is in `.gitignore` and `.dockerignore`, so it is not committed and not copied into the image. Do not put quotes around the values, and use only letters, digits, `-` and `_` in the key, the user name and the password. `openssl rand -hex 24` makes a value that fits both. Without the file, or with a variable left out, the pool or the page stays off.
+
+The pool needs no other port: it uses 50000/udp, and its page is on 50005/tcp. The servers and the Bot Hosts are given the key alone, without the `1=` in front. Make `.env` on the server itself. If you copy the project folder to the server, leave `.env` out of the copy, or it replaces the one there.
 
 With `docker run`, give the same two variables with `-e` or `--env-file`.
 

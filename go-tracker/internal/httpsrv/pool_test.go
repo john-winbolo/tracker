@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -23,11 +24,26 @@ import (
 	"github.com/john-winbolo/tracker/go-tracker/internal/stats"
 )
 
+// remoteConn is a connection that says it comes from addr.
+type remoteConn struct {
+	net.Conn
+	addr net.Addr
+}
+
+func (c remoteConn) RemoteAddr() net.Addr { return c.addr }
+
 // request runs one request through handleConn and returns every byte the
 // server wrote.
 func request(t *testing.T, req string, reg *registry.Registry, st *stats.Counters, pv PoolSource, auth *PageAuth) []byte {
 	t.Helper()
-	srv, cli := net.Pipe()
+	return requestFrom(t, "192.0.2.200:5000", req, reg, st, pv, auth)
+}
+
+// requestFrom is request from the remote address addr.
+func requestFrom(t *testing.T, addr, req string, reg *registry.Registry, st *stats.Counters, pv PoolSource, auth *PageAuth) []byte {
+	t.Helper()
+	pipe, cli := net.Pipe()
+	srv := remoteConn{pipe, net.TCPAddrFromAddrPort(netip.MustParseAddrPort(addr))}
 	done := make(chan struct{})
 	go func() {
 		handleConn(srv, reg, st, func() int64 { return 3 }, func() int64 { return 4 }, pv, auth, slog.Default())
@@ -71,7 +87,7 @@ func poolWithHostAndServer(t *testing.T) *pool.Pool {
 	}
 	hid, hkey := register("192.0.2.1:1000", pool.RoleHost, pool.EncodeHostDetails(pool.HostDetails{
 		InstanceID: [8]byte{1}, Build: [3]byte{1, 9, 2}, Slots: 3, Region: "eu", Name: "<host & co>",
-		Brains: []pool.HostBrain{{Name: "GoalHunter", Version: 1, Flags: pool.BrainFlagMatchesTable}},
+		Brains: []pool.HostBrain{{Name: "GoalHunter", Version: 1, Flags: pool.BrainFlagInstalled}},
 	}))
 	sid, skey := register("192.0.2.2:27500", pool.RoleServer, pool.EncodeServerDetails(pool.ServerDetails{
 		InstanceID: [8]byte{2}, Build: [3]byte{1, 9, 2}, GamePort: 27500, Region: "us", Name: "Server One",
@@ -95,7 +111,10 @@ func TestLegacyOutputUnchangedWithPoolOn(t *testing.T) {
 		Key:     registry.Key{IP: [4]byte{10, 0, 0, 1}, Port: 50000, StartTime: 1},
 		Address: "host.example", MapName: "everard", Version: "1.18", GameType: proto.GameOpen,
 	}, time.Now())
+	// Each request counts itself before its answer is written, so every
+	// answer to a first request says 1.
 	st := stats.New()
+	st.IncHTTP()
 	var want bytes.Buffer
 	if err := WriteResponse(&want, reg, st, 3, 4); err != nil {
 		t.Fatal(err)
@@ -118,7 +137,7 @@ func TestLegacyOutputUnchangedWithPoolOn(t *testing.T) {
 			pv   PoolSource
 			auth *PageAuth
 		}{{nil, nil}, {p, nil}, {nil, auth}, {p, auth}} {
-			got := request(t, req, reg, st, c.pv, c.auth)
+			got := request(t, req, reg, stats.New(), c.pv, c.auth)
 			if !bytes.Equal(got, want.Bytes()) {
 				t.Errorf("%q (pool %v, auth %v): output differs from the legacy bytes\ngot:  %q\nwant: %q",
 					req, c.pv != nil, c.auth != nil, got, want.Bytes())
@@ -130,7 +149,7 @@ func TestLegacyOutputUnchangedWithPoolOn(t *testing.T) {
 	for _, path := range []string{"/pool", "/pool/", "/pool.json"} {
 		for _, extra := range []string{"", cred + "\r\n"} {
 			req := "GET " + path + " HTTP/1.0\r\n" + extra + "\r\n"
-			if got := request(t, req, reg, st, p, nil); !bytes.Equal(got, want.Bytes()) {
+			if got := request(t, req, reg, stats.New(), p, nil); !bytes.Equal(got, want.Bytes()) {
 				t.Errorf("%q with no page password: %q", req, got)
 			}
 		}
@@ -155,9 +174,10 @@ func authHeader(user, pass string) string {
 func TestPoolPageNeedsPassword(t *testing.T) {
 	p := poolWithHostAndServer(t)
 	auth := testAuth(t)
+	client := 0
 	for _, path := range []string{"/pool", "/pool/", "/pool.json"} {
 		for _, hdr := range []string{
-			"",
+			"", // not counted as a failed login
 			authHeader("admin", "wrong") + "\r\n",
 			authHeader("other", "s3cret:with:colons") + "\r\n",
 			authHeader("admin", "s3cret") + "\r\n", // the password cut at its first ':'
@@ -166,7 +186,8 @@ func TestPoolPageNeedsPassword(t *testing.T) {
 			"Authorization: Basic !!!\r\n",
 		} {
 			req := "GET " + path + " HTTP/1.1\r\nHost: t\r\n" + hdr + "\r\n"
-			out := string(request(t, req, registry.New(), stats.New(), p, auth))
+			client++ // one address each, so none is refused for too many tries
+			out := string(requestFrom(t, fmt.Sprintf("192.0.2.%d:5000", client), req, registry.New(), stats.New(), p, auth))
 			head, body, _ := strings.Cut(out, "\r\n\r\n")
 			if !strings.HasPrefix(head, "HTTP/1.1 401 Unauthorized\r\n") ||
 				!strings.Contains(head, "\r\nWWW-Authenticate: Basic realm=\"WinBolo bot pool\"\r\n") ||
@@ -179,13 +200,13 @@ func TestPoolPageNeedsPassword(t *testing.T) {
 			}
 		}
 	}
-	if n := auth.Failures(); n != 21 {
-		t.Errorf("failures = %d, want 21", n)
+	if n := auth.Failures(); n != 18 {
+		t.Errorf("failures = %d, want 18", n)
 	}
 	// The right credentials, with the header name in lower case.
 	out := string(request(t, "GET /pool.json HTTP/1.1\r\nauthorization: basic "+
 		base64.StdEncoding.EncodeToString([]byte("admin:s3cret:with:colons"))+"\r\n\r\n", registry.New(), stats.New(), p, auth))
-	if !strings.HasPrefix(out, "HTTP/1.1 200 OK\r\n") || !strings.Contains(out, `"page_login_failures": 21`) {
+	if !strings.HasPrefix(out, "HTTP/1.1 200 OK\r\n") || !strings.Contains(out, `"page_login_failures": 18`) {
 		t.Errorf("lower-case header: %q", out)
 	}
 }
@@ -289,7 +310,7 @@ func TestPoolHTML(t *testing.T) {
 		"&lt;host &amp; co&gt;", // names are escaped
 		"Server One",
 		"192.0.2.2:27500 (Server One): announcing, seats 0, ping -",
-		"host lacks Roost 0000000000000002",
+		"host has no installed copy of Roost 0000000000000002",
 		"<tr><td>Registrations</td><td>2</td></tr>",
 		"<tr><td>Failed logins to this page</td><td>0</td></tr>",
 	} {
@@ -304,5 +325,197 @@ func TestPoolHTML(t *testing.T) {
 	off := string(request(t, "GET /pool HTTP/1.1\r\n"+authHeader("admin", "s3cret:with:colons")+"\r\n\r\n", registry.New(), stats.New(), pool.New(pool.Config{}), testAuth(t)))
 	if !strings.Contains(off, "The pool is off") {
 		t.Errorf("pool off page: %s", off)
+	}
+}
+
+// TestLoginAttemptsPerAddress checks the limit on wrong logins through the
+// whole request path, and that it never changes the legacy output.
+func TestLoginAttemptsPerAddress(t *testing.T) {
+	p := poolWithHostAndServer(t)
+	auth := testAuth(t)
+	var log bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	defer slog.SetDefault(old)
+
+	get := func(addr, path, hdr string) string {
+		t.Helper()
+		req := "GET " + path + " HTTP/1.1\r\n" + hdr + "\r\n"
+		return string(requestFrom(t, addr, req, registry.New(), stats.New(), p, auth))
+	}
+	status := func(out string) string { return strings.Split(out, " ")[1] }
+	good := authHeader("admin", "s3cret:with:colons") + "\r\n"
+	bad := authHeader("admin", "wrong") + "\r\n"
+	legacy := get("192.0.2.9:1", "/", "")
+
+	// No header, many times: 401, not counted, not logged, never refused.
+	for i := 0; i < 20; i++ {
+		if s := status(get("192.0.2.1:1000", "/pool", "")); s != "401" {
+			t.Fatalf("no header, request %d: %s", i, s)
+		}
+	}
+	if auth.Failures() != 0 || log.Len() != 0 {
+		t.Errorf("requests with no header: %d failures, log %q", auth.Failures(), log.String())
+	}
+
+	// Four wrong passwords, then the right one, starts the count again.
+	for i := 0; i < 4; i++ {
+		get("192.0.2.1:1000", "/pool", bad)
+	}
+	if s := status(get("192.0.2.1:1000", "/pool", good)); s != "200" {
+		t.Errorf("right password after 4 wrong ones: %s", s)
+	}
+	// Five wrong ones from any ports of the address, then it is refused.
+	for i := 0; i < 5; i++ {
+		if s := status(get(fmt.Sprintf("192.0.2.1:%d", 2000+i), "/pool.json", bad)); s != "401" {
+			t.Errorf("wrong password %d: %s", i+1, s)
+		}
+	}
+	for _, hdr := range []string{good, bad, ""} {
+		for _, path := range []string{"/pool", "/pool/", "/pool.json"} {
+			out := get("192.0.2.1:3000", path, hdr)
+			head, body, _ := strings.Cut(out, "\r\n\r\n")
+			if status(out) != "429" || !strings.Contains(head, "\r\nRetry-After: 60\r\n") ||
+				!strings.Contains(head, "\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\n") ||
+				strings.Contains(out, "Server One") {
+				t.Errorf("refused address, %s %q: %q", path, hdr, out)
+			}
+		}
+	}
+	if n := auth.Failures(); n != 9 {
+		t.Errorf("failures = %d, want 9", n)
+	}
+	if n := strings.Count(log.String(), "failed login"); n != 9 {
+		t.Errorf("%d failed logins logged, want 9", n)
+	}
+	if strings.Contains(log.String(), "wrong\"") || strings.Contains(log.String(), "s3cret") {
+		t.Errorf("a password in the log: %s", log.String())
+	}
+
+	// The refused address gets the legacy output, byte for byte, whatever
+	// header it sends; another address can log in.
+	for _, path := range []string{"/", "/index.html", "/poolx"} {
+		for _, hdr := range []string{"", bad, good} {
+			if out := get("192.0.2.1:4000", path, hdr); out != legacy {
+				t.Errorf("legacy output to the refused address for %s: %q", path, out)
+			}
+		}
+	}
+	if s := status(get("192.0.2.2:1000", "/pool", good)); s != "200" {
+		t.Errorf("another address: %s", s)
+	}
+}
+
+func TestLoginRefusalEnds(t *testing.T) {
+	auth := testAuth(t)
+	good := []byte("GET /pool HTTP/1.1\r\n" + authHeader("admin", "s3cret:with:colons") + "\r\n\r\n")
+	bad := []byte("GET /pool HTTP/1.1\r\n" + authHeader("admin", "wrong") + "\r\n\r\n")
+	now := time.Unix(1764115200, 0)
+	for i := 0; i < 5; i++ {
+		if r := auth.checkRequest(bad, "a", now); r != loginWrong {
+			t.Fatalf("try %d: %v", i, r)
+		}
+	}
+	// Trying while refused does not make the time longer.
+	if r := auth.checkRequest(good, "a", now.Add(59*time.Second)); r != loginRefused {
+		t.Errorf("after 59 s: %v, want refused", r)
+	}
+	if r := auth.checkRequest(good, "a", now.Add(60*time.Second)); r != loginOK {
+		t.Errorf("after 60 s: %v, want OK", r)
+	}
+	// Wrong logins are forgotten after a minute.
+	for i := 0; i < 4; i++ {
+		auth.checkRequest(bad, "b", now)
+	}
+	later := now.Add(time.Minute)
+	for i := 0; i < 5; i++ {
+		if r := auth.checkRequest(bad, "b", later); r != loginWrong {
+			t.Errorf("try %d a minute later: %v", i, r)
+		}
+	}
+	if r := auth.checkRequest(good, "b", later); r != loginRefused {
+		t.Errorf("after 5 more: %v, want refused", r)
+	}
+}
+
+func TestLoginTableIsBounded(t *testing.T) {
+	auth := testAuth(t)
+	bad := []byte("GET /pool HTTP/1.1\r\n" + authHeader("admin", "wrong") + "\r\n\r\n")
+	now := time.Unix(1764115200, 0)
+	for i := 0; i < maxLoginAddrs+50; i++ {
+		auth.checkRequest(bad, fmt.Sprint("addr", i), now.Add(time.Duration(i)*time.Millisecond))
+	}
+	if len(auth.tries) != maxLoginAddrs {
+		t.Errorf("table holds %d addresses, want %d", len(auth.tries), maxLoginAddrs)
+	}
+	// The oldest ones went.
+	if _, ok := auth.tries["addr49"]; ok {
+		t.Error("addr49 still in the table")
+	}
+	if _, ok := auth.tries["addr50"]; !ok {
+		t.Error("addr50 not in the table")
+	}
+	// Entries that ran out go together when room is needed.
+	auth.checkRequest(bad, "new", now.Add(time.Hour))
+	if len(auth.tries) != 1 {
+		t.Errorf("table holds %d addresses after an hour, want 1", len(auth.tries))
+	}
+}
+
+// TestHTTPCounterCountsLegacyOnly checks the number the legacy output shows.
+func TestHTTPCounterCountsLegacyOnly(t *testing.T) {
+	p := poolWithHostAndServer(t)
+	auth := testAuth(t)
+	st := stats.New()
+	good := authHeader("admin", "s3cret:with:colons") + "\r\n"
+	for _, req := range []string{
+		"GET /pool HTTP/1.1\r\n" + good + "\r\n",
+		"GET /pool.json HTTP/1.1\r\n" + good + "\r\n",
+		"GET /pool HTTP/1.1\r\n\r\n",
+	} {
+		request(t, req, registry.New(), st, p, auth)
+	}
+	if n := st.HTTP.Load(); n != 0 {
+		t.Errorf("pool page requests counted: %d", n)
+	}
+	for i := 1; i <= 3; i++ {
+		out := string(request(t, "GET / HTTP/1.1\r\n\r\n", registry.New(), st, p, auth))
+		if want := fmt.Sprintf("Number of Tracker Web Requests: %d<BR>", i); !strings.Contains(out, want) {
+			t.Errorf("legacy request %d: output lacks %q", i, want)
+		}
+	}
+	// With no page login /pool is a legacy request.
+	request(t, "GET /pool HTTP/1.1\r\n\r\n", registry.New(), st, p, nil)
+	if n := st.HTTP.Load(); n != 4 {
+		t.Errorf("count %d, want 4", n)
+	}
+}
+
+func TestPoolHTMLBrainsAndList(t *testing.T) {
+	yes, no := true, false
+	v := pool.View{
+		Enabled: true, ListSize: 16, NotListed: 1,
+		Hosts: []pool.HostView{{Name: "h", Brains: []pool.BrainView{
+			{Name: "plain", Version: "1", Installed: &yes},
+			{Name: "cached", Version: "2", Installed: &no},
+			{Name: "same", Version: "3", Installed: &yes, MatchesTable: &yes},
+			{Name: "changed", Version: "4", Installed: &yes, MatchesTable: &no},
+		}}},
+		Servers: []pool.ServerView{{Name: "in", Listed: true}, {Name: "out"}},
+	}
+	var b bytes.Buffer
+	if err := WritePoolResponse(&b, pagePoolHTML, v); err != nil {
+		t.Fatal(err)
+	}
+	out := b.String()
+	for _, want := range []string{
+		"plain 1<br>cached 2 (download cache)<br>same 3<br>changed 4 (files differ from the table)<br>",
+		"The list sent to hosts holds 16 servers. 1 of the registered servers are not in it.",
+		"<td>in</td>",
+		`<td>out <span class="mark">(not in the list sent to hosts)</span></td>`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("page lacks %q\n%s", want, out)
+		}
 	}
 }

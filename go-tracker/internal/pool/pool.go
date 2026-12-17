@@ -2,7 +2,8 @@
 
 // Package pool runs the bot pool: Bot Hosts and servers register with the
 // tracker under a pool key, and the tracker sends each host the list of
-// servers in the pool. The protocol is in winbolo's plans/bot-pool.md.
+// servers in the pool. The protocol is described in docs/BOT_POOL_PROTOCOL.md
+// at the top of this repository.
 //
 // The package does no network I/O. Handle takes one received datagram and
 // returns the packets to send; the UDP server sends them. The clock is
@@ -29,8 +30,10 @@ const (
 	// TimeStep is the length of one challenge time step. A REGISTER may
 	// answer a challenge from the current or the previous step.
 	TimeStep = 30 * time.Second
-	// HelloLimit HELLOs are answered per address in HelloWindow.
-	HelloLimit  = 4
+	// HelloLimit HELLOs are answered per address in HelloWindow. Several
+	// hosts and servers can be behind one address, and all of them register
+	// at the same time after a tracker restart.
+	HelloLimit  = 16
 	HelloWindow = 10 * time.Second
 	// DefaultMaxHosts and DefaultMaxServers are the default caps.
 	DefaultMaxHosts   = 64
@@ -55,7 +58,6 @@ const (
 	RefusedNoPool    = "no_pool"
 	RefusedVersion   = "version"
 	RefusedKeyID     = "key_id"
-	RefusedBanned    = "banned"
 	RefusedOldNonce  = "old_nonce"
 	RefusedBadMAC    = "bad_mac"
 	RefusedRepeated  = "repeated"
@@ -75,9 +77,6 @@ type Config struct {
 	// the default (64).
 	MaxHosts   int
 	MaxServers int
-	// Refused reports whether an address is on the ban list (error 5).
-	// Nil refuses nobody.
-	Refused func(netip.Addr) bool
 	// Logger receives the pool's log lines. Nil uses slog.Default().
 	Logger *slog.Logger
 	// Secret is the challenge secret. Nil makes a random one; tests set it
@@ -85,6 +84,11 @@ type Config struct {
 	Secret []byte
 	// Rand supplies session ids. Nil uses crypto/rand.
 	Rand io.Reader
+	// ListVersion is the server list version at start. Zero picks a random
+	// one, so a host that still holds a version from before a tracker
+	// restart does not name the current version by chance and miss the new
+	// list. Tests set it.
+	ListVersion uint32
 }
 
 // Packet is one datagram to send.
@@ -141,7 +145,6 @@ type Pool struct {
 	keys       map[byte][]byte
 	maxHosts   int
 	maxServers int
-	refused    func(netip.Addr) bool
 	log        *slog.Logger
 	secret     []byte
 	rand       io.Reader
@@ -150,20 +153,20 @@ type Pool struct {
 	byInstance map[[8]byte]uint64
 	usedNonces map[[NonceSize + TrackerNonceSize]byte]usedNonce
 	hellos     map[[4]byte][]time.Time
-	helloCap   int // most addresses in hellos; maxHelloAddrs, smaller in tests
-	version    uint32
+	helloCap   int    // most addresses in hellos; maxHelloAddrs, smaller in tests
+	version    uint32 // server list version, never 0
+	unlisted   int    // servers the list had no room for at the last change
 	order      uint64
 	counters   Counters
 }
 
-// New makes a Pool. It panics if it cannot read random bytes for the
-// challenge secret, as crypto/rand does not fail on supported systems.
+// New makes a Pool. It panics if it cannot read random bytes, as
+// crypto/rand does not fail on supported systems.
 func New(cfg Config) *Pool {
 	p := &Pool{
 		keys:       cfg.Keys,
 		maxHosts:   cfg.MaxHosts,
 		maxServers: cfg.MaxServers,
-		refused:    cfg.Refused,
 		log:        cfg.Logger,
 		secret:     cfg.Secret,
 		rand:       cfg.Rand,
@@ -172,7 +175,7 @@ func New(cfg Config) *Pool {
 		usedNonces: make(map[[NonceSize + TrackerNonceSize]byte]usedNonce),
 		hellos:     make(map[[4]byte][]time.Time),
 		helloCap:   maxHelloAddrs,
-		version:    1,
+		version:    cfg.ListVersion,
 	}
 	p.counters.Refused = make(map[string]uint64)
 	if p.maxHosts == 0 {
@@ -192,6 +195,13 @@ func New(cfg Config) *Pool {
 		if _, err := io.ReadFull(rand.Reader, p.secret); err != nil {
 			panic("pool: no random bytes for the challenge secret: " + err.Error())
 		}
+	}
+	for p.version == 0 {
+		var b [4]byte
+		if _, err := io.ReadFull(rand.Reader, b[:]); err != nil {
+			panic("pool: no random bytes for the list version: " + err.Error())
+		}
+		p.version = binary.BigEndian.Uint32(b[:])
 	}
 	return p
 }
@@ -225,7 +235,7 @@ func (p *Pool) Handle(b []byte, src netip.AddrPort, now time.Time) []Packet {
 	case OpUpdate, OpBye:
 		p.handleSession(b, src, now, &out)
 	default:
-		// Tracker-to-client opcodes and the reserved range.
+		// Tracker-to-client opcodes.
 		p.log.Debug("pool: dropped packet with an opcode the tracker does not take", "op", b[2], "src", src.String())
 	}
 	return out
@@ -311,10 +321,6 @@ func (p *Pool) handleHello(b []byte, src netip.AddrPort, now time.Time, out *[]P
 		p.refuse(RefusedMalformed)
 		p.log.Debug("pool: HELLO with unknown role", "src", src.String(), "role", h.Role)
 		return
-	case p.refused != nil && p.refused(src.Addr()):
-		p.refuse(RefusedBanned)
-		*out = append(*out, errorTo(src, h.ClientNonce, ErrCodeRefused))
-		return
 	}
 	tn := TrackerNonce(p.secret, src, h.ClientNonce, h.Role, h.KeyID, step(now))
 	*out = append(*out, Packet{Dst: src, Data: EncodeChallenge(Challenge{ClientNonce: h.ClientNonce, TrackerNonce: tn})})
@@ -384,12 +390,6 @@ func (p *Pool) handleRegister(b []byte, src netip.AddrPort, now time.Time, out *
 		return
 	}
 
-	if p.refused != nil && p.refused(src.Addr()) {
-		p.refuse(RefusedBanned)
-		*out = append(*out, errorTo(src, cn, ErrCodeRefused))
-		return
-	}
-
 	s := &session{
 		role:         r.Role,
 		keyID:        r.KeyID,
@@ -406,7 +406,7 @@ func (p *Pool) handleRegister(b []byte, src netip.AddrPort, now time.Time, out *
 		d, err := DecodeHostDetails(r.Body)
 		if err != nil {
 			p.refuse(RefusedMalformed)
-			p.log.Debug("pool: host REGISTER with a malformed body", "src", src.String(), "err", err)
+			p.log.Info("pool: host REGISTER with a malformed body", "src", src.String(), "err", err)
 			return
 		}
 		s.host = d
@@ -415,15 +415,18 @@ func (p *Pool) handleRegister(b []byte, src netip.AddrPort, now time.Time, out *
 		d, err := DecodeServerDetails(r.Body)
 		if err != nil {
 			p.refuse(RefusedMalformed)
-			p.log.Debug("pool: server REGISTER with a malformed body", "src", src.String(), "err", err)
+			p.log.Info("pool: server REGISTER with a malformed body", "src", src.String(), "err", err)
 			return
 		}
 		s.server = d
 		s.instance = d.InstanceID
 	}
 
-	// A registration with the instance id of a live session replaces it
-	// and does not count against the cap.
+	// A registration replaces the live session with the same instance id.
+	// A program that was stopped without a BYE comes back with a new
+	// instance id, so it also replaces any session of the same role at the
+	// same address. The MAC has been checked above, so only a holder of the
+	// pool key gets here. Replaced sessions do not count against the cap.
 	var old *session
 	if id, ok := p.byInstance[s.instance]; ok {
 		old = p.sessions[id]
@@ -436,7 +439,13 @@ func (p *Pool) handleRegister(b []byte, src netip.AddrPort, now time.Time, out *
 			"src", src.String(), "role", roleName(r.Role), "session", hexID(old.id))
 		return
 	}
-	if old == nil {
+	var replaced []*session
+	for _, o := range p.sortedLocked() {
+		if o == old || s.sameEndpoint(o) {
+			replaced = append(replaced, o)
+		}
+	}
+	if len(replaced) == 0 {
 		hosts, servers := p.countsLocked()
 		if (r.Role == RoleHost && hosts >= p.maxHosts) || (r.Role == RoleServer && servers >= p.maxServers) {
 			p.refuse(RefusedPoolFull)
@@ -456,11 +465,12 @@ func (p *Pool) handleRegister(b []byte, src netip.AddrPort, now time.Time, out *
 	s.order = p.order
 
 	listChanged := r.Role == RoleServer
-	if old != nil {
-		p.removeLocked(old)
+	for _, o := range replaced {
+		p.removeLocked(o)
 		p.counters.Replaced++
 		p.log.Info("pool: session replaced by a new registration",
-			"old_session", hexID(old.id), "session", hexID(s.id), "role", roleName(s.role))
+			"old_session", hexID(o.id), "session", hexID(s.id), "role", roleName(s.role),
+			"same_instance", o == old)
 	}
 	p.sessions[s.id] = s
 	p.byInstance[s.instance] = s.id
@@ -627,6 +637,13 @@ func (p *Pool) bumpLocked(out *[]Packet) {
 	if p.version == 0 {
 		p.version = 1
 	}
+	_, servers := p.countsLocked()
+	unlisted := max(0, servers-MaxServerEntries)
+	if unlisted > 0 && unlisted != p.unlisted {
+		p.log.Warn("pool: more servers than the server list holds, the rest are not sent to hosts",
+			"servers", servers, "listed", MaxServerEntries, "not_listed", unlisted)
+	}
+	p.unlisted = unlisted
 	for _, s := range p.sortedLocked() {
 		if s.role == RoleHost {
 			*out = append(*out, p.serversPacket(s))
@@ -691,11 +708,26 @@ func (s *session) serverAddr() [4]byte {
 	return s.regAddr.As4()
 }
 
-// listLocked builds the server list: servers that want hosts first, then
-// by time of registration, at most 16 entries.
-func (p *Pool) listLocked() ServerList {
+// sameEndpoint reports whether o is a session of the same role at the same
+// place as s: the same listed address and game port for a server, the same
+// source address and listen port for a host. Listen port 0 says the port is
+// not known, so it matches nothing.
+func (s *session) sameEndpoint(o *session) bool {
+	if s.role != o.role {
+		return false
+	}
+	if s.role == RoleServer {
+		return s.serverAddr() == o.serverAddr() && s.server.GamePort == o.server.GamePort
+	}
+	return s.addr.Addr() == o.addr.Addr() && s.host.ListenPort == o.host.ListenPort && s.host.ListenPort != 0
+}
+
+// listedServers picks the servers that go in the server list out of
+// sessions, which are in registration order: servers that want hosts first,
+// then by time of registration, at most 16.
+func listedServers(sessions []*session) []*session {
 	var servers []*session
-	for _, s := range p.sortedLocked() {
+	for _, s := range sessions {
 		if s.role == RoleServer {
 			servers = append(servers, s)
 		}
@@ -703,11 +735,16 @@ func (p *Pool) listLocked() ServerList {
 	sort.SliceStable(servers, func(i, j int) bool {
 		return servers[i].wantsHosts() && !servers[j].wantsHosts()
 	})
+	if len(servers) > MaxServerEntries {
+		servers = servers[:MaxServerEntries]
+	}
+	return servers
+}
+
+// listLocked builds the server list.
+func (p *Pool) listLocked() ServerList {
 	l := ServerList{Version: p.version}
-	for _, s := range servers {
-		if len(l.Entries) == MaxServerEntries {
-			break
-		}
+	for _, s := range listedServers(p.sortedLocked()) {
 		var flags byte
 		if s.wantsHosts() {
 			flags |= EntryFlagWantsHosts
@@ -716,12 +753,12 @@ func (p *Pool) listLocked() ServerList {
 			flags |= EntryFlagCustomCode
 		}
 		l.Entries = append(l.Entries, ServerEntry{
-			Family:      FamilyIPv4,
-			Addr:        s.serverAddr(),
-			GamePort:    s.server.GamePort,
-			ServerNonce: s.server.ServerNonce,
-			Flags:       flags,
-			Region:      s.server.Region,
+			Family:   FamilyIPv4,
+			Addr:     s.serverAddr(),
+			GamePort: s.server.GamePort,
+			StartID:  s.server.StartID,
+			Flags:    flags,
+			Region:   s.server.Region,
 		})
 	}
 	return l

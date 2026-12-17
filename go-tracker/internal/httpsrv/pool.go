@@ -53,13 +53,28 @@ func poolPage(req []byte) (string, bool) {
 }
 
 // servePoolPage answers a request for the pool page: 401 without the right
-// credentials, else the page. A failed login is logged with the remote
-// address; the credentials sent are never logged.
+// credentials, 429 from an address with too many wrong logins, else the
+// page. A wrong login is logged with the remote address; the credentials
+// sent are never logged. A request with no credentials is not logged.
 func servePoolPage(conn net.Conn, req []byte, page string, pv PoolSource, auth *PageAuth, logger *slog.Logger) {
 	remote := conn.RemoteAddr().String()
-	if !auth.checkRequest(req) {
+	addr := remote
+	if h, _, err := net.SplitHostPort(remote); err == nil {
+		addr = h
+	}
+	refusal := ""
+	switch auth.checkRequest(req, addr, time.Now()) {
+	case loginNone:
+		refusal = unauthorized()
+	case loginWrong:
 		logger.Info("pool page: failed login", "remote", remote, "failures", auth.Failures())
-		if _, err := io.WriteString(conn, unauthorized()); err != nil {
+		refusal = unauthorized()
+	case loginRefused:
+		logger.Debug("pool page: address refused after too many wrong logins", "remote", remote)
+		refusal = tooManyTries()
+	}
+	if refusal != "" {
+		if _, err := io.WriteString(conn, refusal); err != nil {
 			logger.Debug("http write", "err", err, "remote", remote)
 		}
 		return
@@ -113,8 +128,9 @@ var poolTemplate = template.Must(template.New("pool").Funcs(template.FuncMap{
 		}
 		return "no"
 	},
-	"deref": func(b *bool) bool { return b != nil && *b },
-	"join":  strings.Join,
+	// isFalse is true only for a value that is known and false.
+	"isFalse": func(b *bool) bool { return b != nil && !*b },
+	"join":    strings.Join,
 }).Parse(`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>WinBolo bot pool</title>
 <meta http-equiv="refresh" content="15">
@@ -125,7 +141,7 @@ th, td { border: 1px solid #999; padding: 2px 6px; text-align: left; vertical-al
 .mark { color: #b00; font-weight: bold; }
 </style></head><body>
 <h1>Bot pool</h1>
-{{if not .Enabled}}<p>The pool is off: the tracker has no pool key file.</p>{{end}}
+{{if not .Enabled}}<p>The pool is off: the tracker was started with no pool keys.</p>{{end}}
 <p>Server list version {{.ListVersion}}. Hosts {{len .Hosts}} of at most {{.MaxHosts}}, servers {{len .Servers}} of at most {{.MaxServers}}.</p>
 
 <h2>Bot Hosts</h2>
@@ -135,16 +151,17 @@ th, td { border: 1px solid #999; padding: 2px 6px; text-align: left; vertical-al
 <td>{{.Name}}</td><td>{{.Region}}</td><td>{{.Address}} (listen {{.ListenPort}})</td><td>{{.Build}}</td>
 <td>{{.Slots}} (ceiling {{.SlotsMax}}, CPU reserve {{.CPUReserve}}%)</td>
 <td>{{opt .FreeSlots}}</td><td>{{opt .SlotsInUse}}</td><td>{{opt .FreeCPU}}</td>
-<td>{{range .Brains}}{{.Name}} {{.Version}}{{if .MatchesTable}}{{if not (deref .MatchesTable)}} (files differ from the table){{end}}{{end}}<br>{{end}}</td>
+<td>{{range .Brains}}{{.Name}} {{.Version}}{{if isFalse .Installed}} (download cache){{end}}{{if isFalse .MatchesTable}} (files differ from the table){{end}}<br>{{end}}</td>
 <td>{{range .Rows}}{{.Address}}{{if .ServerName}} ({{.ServerName}}){{end}}: {{.State}}, seats {{.Seats}}, ping {{opt .PingMS}}<br>{{end}}</td>
 </tr>{{end}}
 </table>{{else}}<p>No Bot Hosts are registered.</p>{{end}}
 
 <h2>Servers</h2>
+{{if .NotListed}}<p class="mark">The list sent to hosts holds {{.ListSize}} servers. {{.NotListed}} of the registered servers are not in it.</p>{{end}}
 {{if .Servers}}<table>
 <tr><th>Name</th><th>Region</th><th>Address</th><th>Build</th><th>State</th><th>Humans</th><th>Bots</th><th>On server</th><th>On pool hosts</th><th>On players</th><th>Held</th><th>Own slots</th><th>Wants hosts</th><th>Brains</th></tr>
 {{range .Servers}}<tr>
-<td>{{.Name}}</td><td>{{.Region}}</td><td>{{.Address}}</td><td>{{.Build}}</td>
+<td>{{.Name}}{{if not .Listed}} <span class="mark">(not in the list sent to hosts)</span>{{end}}</td><td>{{.Region}}</td><td>{{.Address}}</td><td>{{.Build}}</td>
 {{if .Updated}}<td>{{.State}}</td><td>{{.Humans}}</td><td>{{.Bots}}</td><td>{{.BotsServer}}</td><td>{{.BotsPool}}</td><td>{{.BotsPlayers}}</td><td>{{.BotsHeld}}</td><td>{{.OwnSlots}}</td><td>{{yes .WantsHosts}}</td>
 {{else}}<td colspan="9">no UPDATE yet</td>{{end}}
 <td>{{range .Brains}}{{.Name}} {{.Version}}<br>{{end}}</td>
@@ -155,7 +172,7 @@ th, td { border: 1px solid #999; padding: 2px 6px; text-align: left; vertical-al
 {{if .Marks}}<table>
 <tr><th>Host</th><th>Server</th><th>Why</th></tr>
 {{range .Marks}}<tr><td>{{.HostName}}</td><td>{{.ServerName}}</td>
-<td class="mark">{{if .BuildsDiffer}}builds differ{{if .MissingBrains}}; {{end}}{{end}}{{if .MissingBrains}}host lacks {{join .MissingBrains ", "}}{{end}}</td></tr>{{end}}
+<td class="mark">{{if .BuildsDiffer}}builds differ{{if .MissingBrains}}; {{end}}{{end}}{{if .MissingBrains}}host has no installed copy of {{join .MissingBrains ", "}}{{end}}</td></tr>{{end}}
 </table>{{else}}<p>None.</p>{{end}}
 
 <h2>Counters</h2>

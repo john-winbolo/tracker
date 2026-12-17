@@ -63,7 +63,6 @@ func Serve(ctx context.Context, addr string, reg *registry.Registry, st *stats.C
 			}
 			continue
 		}
-		st.IncHTTP()
 		go handleConn(conn, reg, st, peakHTTP, peakUDP, pv, auth, logger)
 	}
 }
@@ -86,6 +85,10 @@ func handleConn(conn net.Conn, reg *registry.Registry, st *stats.Counters, peakH
 		}
 	}
 
+	// Counted here, after the pool page test, so that only legacy requests
+	// are in the number the legacy output shows. The request is in its own
+	// count, as it always was.
+	st.IncHTTP()
 	if err := WriteResponse(conn, reg, st, peakHTTP(), peakUDP()); err != nil {
 		logger.Debug("http write", "err", err, "remote", conn.RemoteAddr().String())
 	}

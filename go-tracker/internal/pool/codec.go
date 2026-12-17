@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"unicode/utf8"
 )
 
 // Wire constants. Every pool packet opens with 'W', 'B', an opcode and the
@@ -16,20 +17,20 @@ import (
 const (
 	ProtocolVersion = 1
 
-	OpHello      = 160
-	OpChallenge  = 161
-	OpRegister   = 162
-	OpRegistered = 163
-	OpUpdate     = 164
-	OpUpdateAck  = 165
-	OpServers    = 166
-	OpBye        = 167
-	OpError      = 168
+	OpHello      = 246
+	OpChallenge  = 247
+	OpRegister   = 248
+	OpRegistered = 249
+	OpUpdate     = 250
+	OpUpdateAck  = 251
+	OpServers    = 252
+	OpBye        = 253
+	OpError      = 254
 
-	// OpFirst and OpLast bound the opcodes the pool owns (169 to 179 are
-	// reserved for later versions).
-	OpFirst = 160
-	OpLast  = 179
+	// OpFirst and OpLast bound the opcodes the pool owns. They come after
+	// the numbers the game uses for its own packets.
+	OpFirst = 246
+	OpLast  = 254
 
 	RoleHost   = 1
 	RoleServer = 2
@@ -81,7 +82,7 @@ const (
 	ErrCodeKeyID          = 2 // key id not known
 	ErrCodeSessionUnknown = 3 // session not known
 	ErrCodePoolFull       = 4 // pool full
-	ErrCodeRefused        = 5 // refused (ban list)
+	ErrCodeRefused        = 5 // refused; the tracker does not send this one today
 	ErrCodeNoPool         = 6 // the tracker has no pool
 )
 
@@ -105,15 +106,21 @@ const (
 	EntryFlagCustomCode = 0x02
 )
 
-// Host brain flag: the files match the table built into the program.
-const BrainFlagMatchesTable = 0x01
+// Host brain flags (REGISTER body, role 1). A build with no shipped table
+// leaves BrainFlagHasTable and BrainFlagMatchesTable clear: it cannot tell
+// whether the files are the shipped ones.
+const (
+	BrainFlagMatchesTable = 0x01 // the files match the shipped table
+	BrainFlagInstalled    = 0x02 // in the install folder; clear: in the download cache
+	BrainFlagHasTable     = 0x04 // this build has a shipped table
+)
 
 // ErrMalformed is returned for a packet whose length or fields do not fit
 // its layout.
 var ErrMalformed = errors.New("pool: malformed packet")
 
 // IsPoolPacket reports whether b is a pool packet: 'W', 'B', then an opcode
-// from 160 to 179. The UDP server tests this before the legacy length test
+// from 246 to 254. The UDP server tests this before the legacy length test
 // so a pool packet of 76 or 111 bytes never reaches the INFO_PACKET decoder.
 func IsPoolPacket(b []byte) bool {
 	return len(b) >= HeaderSize && b[0] == 'W' && b[1] == 'B' &&
@@ -241,6 +248,27 @@ func (r *reader) str(max int) string {
 	return string(r.take(n))
 }
 
+// printable reads text like str and refuses bytes below 0x20, 0x7F and
+// text that is not valid UTF-8. Names and regions go to the log and to the
+// pool page.
+func (r *reader) printable(max int) string {
+	s := r.str(max)
+	if r.err != nil {
+		return ""
+	}
+	if !utf8.ValidString(s) {
+		r.err = fmt.Errorf("%w: a name or region is not valid UTF-8", ErrMalformed)
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7F {
+			r.err = fmt.Errorf("%w: a name or region has control byte 0x%02x", ErrMalformed, s[i])
+			return ""
+		}
+	}
+	return s
+}
+
 type writer struct{ b []byte }
 
 func (w *writer) u8(v byte)    { w.b = append(w.b, v) }
@@ -259,7 +287,7 @@ func (w *writer) str(s string, max int) {
 }
 
 // ---------------------------------------------------------------------------
-// POOL_HELLO (160), 32 bytes.
+// POOL_HELLO (246), 32 bytes.
 
 // Hello is a client's first packet.
 type Hello struct {
@@ -295,7 +323,7 @@ func DecodeHello(b []byte) (Hello, error) {
 }
 
 // ---------------------------------------------------------------------------
-// POOL_CHALLENGE (161), 28 bytes.
+// POOL_CHALLENGE (247), 28 bytes.
 
 // Challenge is the tracker's answer to a HELLO.
 type Challenge struct {
@@ -324,7 +352,7 @@ func DecodeChallenge(b []byte) (Challenge, error) {
 }
 
 // ---------------------------------------------------------------------------
-// POOL_REGISTER (162).
+// POOL_REGISTER (248).
 
 // Register is a client's answer to the challenge. Body holds the encoded
 // host or server details.
@@ -447,8 +475,8 @@ func DecodeHostDetails(body []byte) (HostDetails, error) {
 	d.SlotsMax = r.u8()
 	d.CPUReserve = r.u8()
 	d.Flags = r.u8()
-	d.Region = r.str(MaxRegionLen)
-	d.Name = r.str(MaxNameLen)
+	d.Region = r.printable(MaxRegionLen)
+	d.Name = r.printable(MaxNameLen)
 	n := int(r.u8())
 	if r.err == nil && n > MaxHostBrains {
 		return HostDetails{}, ErrMalformed
@@ -473,12 +501,15 @@ type ServerDetails struct {
 	LinkProto  byte
 	GamePort   uint16
 	// AdvFamily is 0 ("use the address this packet came from") or 4.
-	AdvFamily   byte
-	AdvAddr     [4]byte
-	ServerNonce [8]byte
-	Flags       byte
-	Region      string
-	Name        string
+	AdvFamily byte
+	AdvAddr   [4]byte
+	// StartID is 8 random bytes the server picks at process start. A host
+	// that sees it change for an address knows the server was restarted.
+	// It is not used in any key.
+	StartID [8]byte
+	Flags   byte
+	Region  string
+	Name    string
 }
 
 // EncodeServerDetails builds the server REGISTER body.
@@ -490,7 +521,7 @@ func EncodeServerDetails(d ServerDetails) []byte {
 	w.u16(d.GamePort)
 	w.u8(d.AdvFamily)
 	w.raw(d.AdvAddr[:])
-	w.raw(d.ServerNonce[:])
+	w.raw(d.StartID[:])
 	w.u8(d.Flags)
 	w.str(d.Region, MaxRegionLen)
 	w.str(d.Name, MaxNameLen)
@@ -508,10 +539,10 @@ func DecodeServerDetails(body []byte) (ServerDetails, error) {
 	d.GamePort = r.u16()
 	d.AdvFamily = r.u8()
 	r.fixed(d.AdvAddr[:])
-	r.fixed(d.ServerNonce[:])
+	r.fixed(d.StartID[:])
 	d.Flags = r.u8()
-	d.Region = r.str(MaxRegionLen)
-	d.Name = r.str(MaxNameLen)
+	d.Region = r.printable(MaxRegionLen)
+	d.Name = r.printable(MaxNameLen)
 	if r.err != nil {
 		return ServerDetails{}, r.err
 	}
@@ -522,7 +553,7 @@ func DecodeServerDetails(body []byte) (ServerDetails, error) {
 }
 
 // ---------------------------------------------------------------------------
-// POOL_REGISTERED (163), 47 bytes.
+// POOL_REGISTERED (249), 47 bytes.
 
 // Registered is the tracker's answer to a valid REGISTER.
 type Registered struct {
@@ -833,12 +864,12 @@ func DecodeUpdateAck(body []byte) (UpdateAck, error) {
 
 // ServerEntry is one entry of the POOL_SERVERS list.
 type ServerEntry struct {
-	Family      byte
-	Addr        [4]byte
-	GamePort    uint16
-	ServerNonce [8]byte
-	Flags       byte
-	Region      string // up to 8 bytes, zero filled on the wire
+	Family   byte
+	Addr     [4]byte
+	GamePort uint16
+	StartID  [8]byte // ServerDetails.StartID, as the server sent it
+	Flags    byte
+	Region   string // up to 8 bytes, zero filled on the wire
 }
 
 // ServerList is the POOL_SERVERS body.
@@ -861,7 +892,7 @@ func EncodeServerList(l ServerList) []byte {
 		w.u8(e.Family)
 		w.raw(e.Addr[:])
 		w.u16(e.GamePort)
-		w.raw(e.ServerNonce[:])
+		w.raw(e.StartID[:])
 		w.u8(e.Flags)
 		var region [serverEntryRegion]byte
 		copy(region[:], e.Region)
@@ -885,7 +916,7 @@ func DecodeServerList(body []byte) (ServerList, error) {
 		e.Family = r.u8()
 		r.fixed(e.Addr[:])
 		e.GamePort = r.u16()
-		r.fixed(e.ServerNonce[:])
+		r.fixed(e.StartID[:])
 		e.Flags = r.u8()
 		region := r.take(serverEntryRegion)
 		for j, c := range region {
@@ -904,7 +935,7 @@ func DecodeServerList(body []byte) (ServerList, error) {
 }
 
 // ---------------------------------------------------------------------------
-// POOL_ERROR (168), 14 bytes, no MAC.
+// POOL_ERROR (254), 14 bytes, no MAC.
 
 // ErrorPacket is a refusal.
 type ErrorPacket struct {

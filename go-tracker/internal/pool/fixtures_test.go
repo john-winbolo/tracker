@@ -16,8 +16,9 @@ import (
 	"time"
 )
 
-// The fixtures in testdata/ are complete packets with correct MACs. The
-// game's C codecs decode the same files, so the two repos cannot drift.
+// The fixtures in testdata/ are complete packets with correct MACs, and the
+// two join_proof files. The game's C codecs decode the same files, so the
+// two repos cannot drift.
 // Run "go test ./internal/pool -run TestFixtureFiles -update" to write them
 // again after a deliberate change to the wire format.
 var update = flag.Bool("update", false, "write the testdata fixtures")
@@ -52,15 +53,15 @@ var (
 		},
 	}
 	fxSrvDetails = ServerDetails{
-		InstanceID:  [8]byte(seqBytes(0x31, 8)),
-		Build:       [3]byte{1, 9, 2},
-		LinkProto:   3,
-		GamePort:    27500,
-		AdvFamily:   0,
-		ServerNonce: [8]byte(seqBytes(0x41, 8)),
-		Flags:       ServerFlagLobby,
-		Region:      "us",
-		Name:        "WinBolo US",
+		InstanceID: [8]byte(seqBytes(0x31, 8)),
+		Build:      [3]byte{1, 9, 2},
+		LinkProto:  3,
+		GamePort:   27500,
+		AdvFamily:  0,
+		StartID:    [8]byte(seqBytes(0x41, 8)),
+		Flags:      ServerFlagLobby,
+		Region:     "us",
+		Name:       "WinBolo US",
 	}
 	fxHostUpdate = HostUpdate{
 		FreeSlots:   2,
@@ -103,14 +104,22 @@ func fxSrvKey() [32]byte  { return SessionKey(fxPoolKey, fxSrvNonce, fxSrvTN()) 
 // registered first and has not sent an UPDATE yet.
 func fxServerList() ServerList {
 	return ServerList{Version: 2, Entries: []ServerEntry{{
-		Family:      FamilyIPv4,
-		Addr:        [4]byte{198, 51, 100, 20},
-		GamePort:    27500,
-		ServerNonce: fxSrvDetails.ServerNonce,
-		Flags:       0,
-		Region:      "us",
+		Family:   FamilyIPv4,
+		Addr:     [4]byte{198, 51, 100, 20},
+		GamePort: 27500,
+		StartID:  fxSrvDetails.StartID,
+		Flags:    0,
+		Region:   "us",
 	}}}
 }
+
+// Inputs of the join proof vector.
+var (
+	fxJoinCookie = [JoinCookieSize]byte(seqBytes(0xa0, JoinCookieSize))
+	fxJoinSlots  = byte(3)
+	fxJoinName   = "vps-london"
+	fxJoinPort   = uint16(27600)
+)
 
 type fixture struct {
 	name    string
@@ -133,46 +142,54 @@ func buildFixtures() []fixture {
 		fmt.Sprintf("server %s, client nonce %x, tracker nonce %x", fxSrvAddr, fxSrvNonce, srvTN),
 		fmt.Sprintf("server session id %016x, session key %x", fxSrvID, srvKey))
 	with := func(first string, ctx []string) []string { return append([]string{first}, ctx...) }
+	joinCtx := func(first string) []string {
+		return []string{first, common[0],
+			fmt.Sprintf("cookie %x, slots %d, name %q, listen port %d", fxJoinCookie, fxJoinSlots, fxJoinName, fxJoinPort)}
+	}
 
 	return []fixture{
-		{"hello_host", with("POOL_HELLO (160) from a Bot Host", hostCtx),
+		{"hello_host", with("POOL_HELLO (246) from a Bot Host", hostCtx),
 			EncodeHello(Hello{Version: 1, Role: RoleHost, KeyID: fxKeyID, ClientNonce: fxHostNonce})},
-		{"challenge_host", with("POOL_CHALLENGE (161) to the Bot Host", hostCtx),
+		{"challenge_host", with("POOL_CHALLENGE (247) to the Bot Host", hostCtx),
 			EncodeChallenge(Challenge{ClientNonce: fxHostNonce, TrackerNonce: hostTN})},
-		{"register_host", with("POOL_REGISTER (162) from the Bot Host: vps-london, eu, build 1.9.2, 2 brains; MAC with the pool key", hostCtx),
+		{"register_host", with("POOL_REGISTER (248) from the Bot Host: vps-london, eu, build 1.9.2, 2 brains; MAC with the pool key", hostCtx),
 			EncodeRegister(Register{Version: 1, Role: RoleHost, KeyID: fxKeyID, ClientNonce: fxHostNonce,
 				TrackerNonce: hostTN, Body: EncodeHostDetails(fxHostDetails)}, fxPoolKey)},
-		{"registered_host", with("POOL_REGISTERED (163) to the Bot Host; MAC with the pool key over bytes 0-30 then the tracker nonce", hostCtx),
+		{"registered_host", with("POOL_REGISTERED (249) to the Bot Host; MAC with the pool key over bytes 0-30 then the tracker nonce", hostCtx),
 			EncodeRegistered(Registered{ClientNonce: fxHostNonce, SessionID: fxHostID,
 				UpdateInterval: 15, Timeout: 60, Addr: fxHostAddr}, fxPoolKey, hostTN)},
-		{"hello_server", with("POOL_HELLO (160) from a server", srvCtx),
+		{"hello_server", with("POOL_HELLO (246) from a server", srvCtx),
 			EncodeHello(Hello{Version: 1, Role: RoleServer, KeyID: fxKeyID, ClientNonce: fxSrvNonce})},
-		{"challenge_server", with("POOL_CHALLENGE (161) to the server", srvCtx),
+		{"challenge_server", with("POOL_CHALLENGE (247) to the server", srvCtx),
 			EncodeChallenge(Challenge{ClientNonce: fxSrvNonce, TrackerNonce: srvTN})},
-		{"register_server", with("POOL_REGISTER (162) from the server: WinBolo US, us, game port 27500, family 0, lobby; MAC with the pool key", srvCtx),
+		{"register_server", with("POOL_REGISTER (248) from the server: WinBolo US, us, game port 27500, family 0, lobby; MAC with the pool key", srvCtx),
 			EncodeRegister(Register{Version: 1, Role: RoleServer, KeyID: fxKeyID, ClientNonce: fxSrvNonce,
 				TrackerNonce: srvTN, Body: EncodeServerDetails(fxSrvDetails)}, fxPoolKey)},
-		{"registered_server", with("POOL_REGISTERED (163) to the server", srvCtx),
+		{"registered_server", with("POOL_REGISTERED (249) to the server", srvCtx),
 			EncodeRegistered(Registered{ClientNonce: fxSrvNonce, SessionID: fxSrvID,
 				UpdateInterval: 15, Timeout: 60, Addr: fxSrvAddr}, fxPoolKey, srvTN)},
-		{"servers_host", with("POOL_SERVERS (166) to the Bot Host after REGISTERED, seq 1, list version 2, one entry; MAC with the host session key", hostCtx),
+		{"servers_host", with("POOL_SERVERS (252) to the Bot Host after REGISTERED, seq 1, list version 2, one entry; MAC with the host session key", hostCtx),
 			EncodeSession(SessionPacket{Op: OpServers, Version: 1, SessionID: fxHostID, Seq: 1,
 				Body: EncodeServerList(fxServerList())}, hostKey[:])},
-		{"update_host", with("POOL_UPDATE (164) from the Bot Host, seq 1, holds list version 2, one row; MAC with the host session key", hostCtx),
+		{"update_host", with("POOL_UPDATE (250) from the Bot Host, seq 1, holds list version 2, one row; MAC with the host session key", hostCtx),
 			EncodeSession(SessionPacket{Op: OpUpdate, Version: 1, SessionID: fxHostID, Seq: 1,
 				Body: EncodeHostUpdate(fxHostUpdate)}, hostKey[:])},
-		{"update_ack_host", with("POOL_UPDATE_ACK (165) to the Bot Host, seq 2: list version 2, 1 host, 1 server, 2 free slots", hostCtx),
+		{"update_ack_host", with("POOL_UPDATE_ACK (251) to the Bot Host, seq 2: list version 2, 1 host, 1 server, 2 free slots", hostCtx),
 			EncodeSession(SessionPacket{Op: OpUpdateAck, Version: 1, SessionID: fxHostID, Seq: 2,
 				Body: EncodeUpdateAck(UpdateAck{ListVersion: 2, Hosts: 1, Servers: 1, FreeSlots: 2})}, hostKey[:])},
-		{"update_server", with("POOL_UPDATE (164) from the server, seq 1: running, wants hosts, one brain; MAC with the server session key", srvCtx),
+		{"update_server", with("POOL_UPDATE (250) from the server, seq 1: running, wants hosts, one brain; MAC with the server session key", srvCtx),
 			EncodeSession(SessionPacket{Op: OpUpdate, Version: 1, SessionID: fxSrvID, Seq: 1,
 				Body: EncodeServerUpdate(fxSrvUpdate)}, srvKey[:])},
-		{"bye_host", with("POOL_BYE (167) from the Bot Host, seq 2, no body", hostCtx),
+		{"bye_host", with("POOL_BYE (253) from the Bot Host, seq 2, no body", hostCtx),
 			EncodeSession(SessionPacket{Op: OpBye, Version: 1, SessionID: fxHostID, Seq: 2}, hostKey[:])},
-		{"error_session_unknown", with("POOL_ERROR (168) code 3 (session not known) for the host session id; no MAC", hostCtx),
+		{"error_session_unknown", with("POOL_ERROR (254) code 3 (session not known) for the host session id; no MAC", hostCtx),
 			EncodeError(ErrorPacket{ID: u64Bytes(fxHostID), Code: ErrCodeSessionUnknown, Highest: 1})},
-		{"error_no_pool", with("POOL_ERROR (168) code 6 (the tracker has no pool) for the host's client nonce; no MAC", hostCtx),
+		{"error_no_pool", with("POOL_ERROR (254) code 6 (the tracker has no pool) for the host's client nonce; no MAC", hostCtx),
 			EncodeError(ErrorPacket{ID: fxHostNonce, Code: ErrCodeNoPool, Highest: 1})},
+		{"join_proof_input", joinCtx("HMAC input of the join proof (not a packet): WBPJ, cookie 16, slots 1, host name 32, listen port 2"),
+			joinProofInput(fxJoinCookie, fxJoinSlots, fxJoinName, fxJoinPort)},
+		{"join_proof_key_field", joinCtx("key field of the join packet (not a packet): HMAC-SHA256 of join_proof_input as 64 lower-case hex characters"),
+			[]byte(JoinProof(fxPoolKey, fxJoinCookie, fxJoinSlots, fxJoinName, fxJoinPort))},
 	}
 }
 

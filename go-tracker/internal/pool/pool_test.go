@@ -43,7 +43,9 @@ func newTestPool(t *testing.T, mod func(*Config)) *Pool {
 		Keys:   map[byte][]byte{1: fxPoolKey},
 		Secret: fxSecret,
 		Rand:   &countingRand{},
-		Logger: slog.New(slog.NewTextHandler(testWriter{t}, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		// The fixtures hold list version 2, one above the start.
+		ListVersion: 1,
+		Logger:      slog.New(slog.NewTextHandler(testWriter{t}, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	}
 	if mod != nil {
 		mod(&cfg)
@@ -87,7 +89,7 @@ func hostBody(instance byte, name string) []byte {
 func serverBody(instance byte, name string, flags byte) []byte {
 	d := fxSrvDetails
 	d.InstanceID = [8]byte{0x80, instance}
-	d.ServerNonce = [8]byte{0x90, instance}
+	d.StartID = [8]byte{0x90, instance}
 	d.Name = name
 	d.Flags = flags
 	return EncodeServerDetails(d)
@@ -111,28 +113,38 @@ func (c *client) registerPacket() []byte {
 // REGISTERED.
 func (c *client) register(now time.Time) []Packet {
 	c.t.Helper()
+	out, err := c.tryRegister(now)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	return out
+}
+
+// tryRegister is register with an error in place of a failed test, for use
+// in a goroutine, where Fatal must not be called.
+func (c *client) tryRegister(now time.Time) ([]Packet, error) {
 	out := c.hello(now)
 	if len(out) != 1 {
-		c.t.Fatalf("HELLO: %d answers", len(out))
+		return nil, fmt.Errorf("HELLO: %d answers", len(out))
 	}
 	ch, err := DecodeChallenge(out[0].Data)
 	if err != nil {
-		c.t.Fatalf("HELLO answer: %v (%x)", err, out[0].Data)
+		return nil, fmt.Errorf("HELLO answer: %v (%x)", err, out[0].Data)
 	}
 	c.tn = ch.TrackerNonce
 	out = c.send(c.registerPacket(), now)
 	if len(out) == 0 {
-		c.t.Fatal("REGISTER: no answer")
+		return nil, fmt.Errorf("REGISTER: no answer")
 	}
 	r, err := DecodeRegistered(out[0].Data, fxPoolKey, c.tn)
 	if err != nil {
-		c.t.Fatalf("REGISTER answer: %v (%x)", err, out[0].Data)
+		return nil, fmt.Errorf("REGISTER answer: %v (%x)", err, out[0].Data)
 	}
 	c.id = r.SessionID
 	c.key = SessionKey(fxPoolKey, c.nonce, c.tn)
 	c.seq = 0
 	c.rxSeq = 0
-	return out[1:]
+	return out[1:], nil
 }
 
 func (c *client) session(op byte, body []byte, now time.Time) []Packet {
@@ -420,7 +432,7 @@ func TestListVersionServerJoinsAndLeaves(t *testing.T) {
 	}
 	l, _ := DecodeServerList(got[0].Body)
 	if len(l.Entries) != 1 || l.Entries[0].Addr != [4]byte{192, 0, 2, 2} || l.Entries[0].GamePort != 27500 ||
-		l.Entries[0].Flags != EntryFlagCustomCode || l.Entries[0].ServerNonce != [8]byte{0x90, 1} {
+		l.Entries[0].Flags != EntryFlagCustomCode || l.Entries[0].StartID != [8]byte{0x90, 1} {
 		t.Errorf("entry %+v", l.Entries)
 	}
 
@@ -517,9 +529,7 @@ func TestPoolOff(t *testing.T) {
 }
 
 func TestHelloErrors(t *testing.T) {
-	p := newTestPool(t, func(c *Config) {
-		c.Refused = func(a netip.Addr) bool { return a == netip.MustParseAddr("192.0.2.66") }
-	})
+	p := newTestPool(t, nil)
 	n := [8]byte{1}
 	src := netip.MustParseAddrPort("192.0.2.1:1000")
 	if code := errCode(t, p.Handle(EncodeHello(Hello{Version: 2, Role: 1, KeyID: 1, ClientNonce: n}), src, fxTime)); code != ErrCodeVersion {
@@ -530,10 +540,6 @@ func TestHelloErrors(t *testing.T) {
 	}
 	if out := p.Handle(EncodeHello(Hello{Version: 1, Role: 3, KeyID: 1, ClientNonce: n}), src, fxTime); len(out) != 0 {
 		t.Errorf("role 3 answered")
-	}
-	banned := netip.MustParseAddrPort("192.0.2.66:1000")
-	if code := errCode(t, p.Handle(EncodeHello(Hello{Version: 1, Role: 1, KeyID: 1, ClientNonce: n}), banned, fxTime)); code != ErrCodeRefused {
-		t.Errorf("banned: code %d", code)
 	}
 	// A HELLO longer than 32 bytes is taken.
 	long := append(EncodeHello(Hello{Version: 1, Role: 1, KeyID: 1, ClientNonce: n}), make([]byte, 40)...)
@@ -549,16 +555,16 @@ func TestHelloErrors(t *testing.T) {
 func TestHelloRateLimit(t *testing.T) {
 	p := newTestPool(t, nil)
 	hello := EncodeHello(Hello{Version: 1, Role: 1, KeyID: 1})
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 16; i++ {
 		// Different ports of one address share the limit.
 		src := netip.MustParseAddrPort(fmt.Sprintf("192.0.2.1:%d", 1000+i))
-		if out := p.Handle(hello, src, fxTime.Add(time.Duration(i)*time.Second)); len(out) != 1 {
+		if out := p.Handle(hello, src, fxTime.Add(time.Duration(i)*500*time.Millisecond)); len(out) != 1 {
 			t.Fatalf("HELLO %d not answered", i)
 		}
 	}
 	src := netip.MustParseAddrPort("192.0.2.1:2000")
 	if out := p.Handle(hello, src, fxTime.Add(9*time.Second)); len(out) != 0 {
-		t.Error("fifth HELLO in 10 s answered")
+		t.Error("HELLO 17 in 10 s answered")
 	}
 	if out := p.Handle(hello, netip.MustParseAddrPort("192.0.2.2:2000"), fxTime.Add(9*time.Second)); len(out) != 1 {
 		t.Error("another address was limited")
@@ -634,7 +640,9 @@ func TestSessionFollowsNewAddress(t *testing.T) {
 
 func TestSnapshotMarks(t *testing.T) {
 	p := newTestPool(t, nil)
-	h := newClient(t, p, RoleHost, "192.0.2.1:1000", hostBody(1, "host"))
+	hd := fxHostDetails
+	hd.Brains = []HostBrain{{Name: "GoalHunter", Version: 0x0001000200030004, Flags: BrainFlagInstalled}}
+	h := newClient(t, p, RoleHost, "192.0.2.1:1000", EncodeHostDetails(hd))
 	h.read(h.register(fxTime))
 	s := newClient(t, p, RoleServer, "192.0.2.2:2000", serverBody(1, "same build", 0))
 	s.register(fxTime)
@@ -681,7 +689,7 @@ func TestDropsOtherPackets(t *testing.T) {
 	for _, b := range [][]byte{
 		readHex(t, "challenge_host"), // tracker-to-client opcodes
 		readHex(t, "registered_host"),
-		{'W', 'B', 170, 1, 0, 0, 0, 0}, // reserved
+		{'W', 'B', 255, 1, 0, 0, 0, 0}, // not a pool opcode
 		append([]byte{'W', 'B', OpHello, 1}, make([]byte, MaxPacket)...),
 	} {
 		if out := p.Handle(b, src, fxTime); len(out) != 0 {
@@ -770,7 +778,10 @@ func TestConcurrentHandle(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			c := newClientNoCounter(t, p, i)
-			c.register(fxTime)
+			if _, err := c.tryRegister(fxTime); err != nil {
+				t.Errorf("client %d: %v", i, err)
+				return
+			}
 			for j := 0; j < 20; j++ {
 				c.hostUpdate(0, 1, fxTime)
 				p.Snapshot(fxTime)
@@ -802,14 +813,14 @@ func TestHelloRateLimitTableFull(t *testing.T) {
 	hello := EncodeHello(Hello{Version: 1, Role: 1, KeyID: 1})
 	a := netip.MustParseAddrPort("192.0.2.1:1000")
 	b := netip.MustParseAddrPort("192.0.2.2:1000")
-	for i := 0; i < 4; i++ {
+	for i := 0; i < HelloLimit; i++ {
 		p.Handle(hello, a, fxTime)
 	}
 	p.Handle(hello, b, fxTime)
 	// The table is full. A new address is still answered, every time,
 	// and is not recorded.
 	c := netip.MustParseAddrPort("192.0.2.3:1000")
-	for i := 0; i < 6; i++ {
+	for i := 0; i < HelloLimit+2; i++ {
 		if out := p.Handle(hello, c, fxTime); len(out) != 1 || out[0].Data[2] != OpChallenge {
 			t.Fatalf("HELLO %d from a new address with the table full: %x", i, out)
 		}
@@ -822,11 +833,11 @@ func TestHelloRateLimitTableFull(t *testing.T) {
 	}
 	// An address already in the table keeps its limit.
 	if out := p.Handle(hello, a, fxTime); len(out) != 0 {
-		t.Error("fifth HELLO from a known address answered with the table full")
+		t.Error("HELLO over the limit from a known address answered with the table full")
 	}
 	// Once old entries are purged there is room again and the limit applies.
 	p.Purge(fxTime.Add(HelloWindow))
-	for i := 0; i < 4; i++ {
+	for i := 0; i < HelloLimit; i++ {
 		p.Handle(hello, c, fxTime.Add(HelloWindow))
 	}
 	if out := p.Handle(hello, c, fxTime.Add(HelloWindow)); len(out) != 0 {
@@ -864,5 +875,308 @@ func TestReplacementNeedsSameRole(t *testing.T) {
 	s2.register(fxTime)
 	if v := p.Snapshot(fxTime); len(v.Servers) != 1 || v.Servers[0].Name != "s again" || v.Counters.Replaced != 1 {
 		t.Errorf("servers %+v replaced %d", v.Servers, v.Counters.Replaced)
+	}
+}
+
+// challenge runs HELLO and keeps the tracker nonce, so registerPacket can
+// be sent.
+func (c *client) challenge(now time.Time) {
+	c.t.Helper()
+	out := c.hello(now)
+	if len(out) != 1 {
+		c.t.Fatalf("HELLO: %d answers", len(out))
+	}
+	ch, err := DecodeChallenge(out[0].Data)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.tn = ch.TrackerNonce
+}
+
+// TestRestartedServerReplacesItself covers a server that was killed and
+// started again: it sends no BYE and comes back with a new instance id at
+// the same address.
+func TestRestartedServerReplacesItself(t *testing.T) {
+	p := newTestPool(t, func(c *Config) { c.MaxServers = 2 })
+	h := newClient(t, p, RoleHost, "192.0.2.1:1000", hostBody(1, "h"))
+	h.read(h.register(fxTime))
+	s1 := newClient(t, p, RoleServer, "192.0.2.2:27500", serverBody(1, "before", 0))
+	h.read(s1.register(fxTime))
+	h.read(s1.serverUpdate(true, nil, fxTime))
+	// Another server on the same address with its own game port stays. It
+	// also fills the pool, so the replacement is not held back by the cap.
+	d := fxSrvDetails
+	d.InstanceID, d.GamePort, d.Name = [8]byte{0x80, 9}, 27501, "other port"
+	other := newClient(t, p, RoleServer, "192.0.2.2:27501", EncodeServerDetails(d))
+	h.read(other.register(fxTime))
+
+	// A REGISTER for the same address without the pool key replaces nothing.
+	s2 := newClient(t, p, RoleServer, "192.0.2.2:27500", serverBody(2, "after", 0))
+	s2.challenge(fxTime.Add(time.Second))
+	bad := EncodeRegister(Register{Version: 1, Role: RoleServer, KeyID: 1, ClientNonce: s2.nonce,
+		TrackerNonce: s2.tn, Body: s2.body}, []byte("not-the-pool-key-at-all"))
+	if out := s2.send(bad, fxTime.Add(time.Second)); len(out) != 0 {
+		t.Errorf("REGISTER with another key answered: %x", out)
+	}
+	if v := p.Snapshot(fxTime); len(v.Servers) != 2 || v.Counters.Replaced != 0 {
+		t.Fatalf("servers %+v after a REGISTER with another key", v.Servers)
+	}
+
+	got := h.read(s2.register(fxTime.Add(time.Second)))
+	if ops(got) != "SERVERS" {
+		t.Fatalf("host was sent %q, want SERVERS", ops(got))
+	}
+	l, _ := DecodeServerList(got[0].Body)
+	if len(l.Entries) != 2 || l.Entries[0].GamePort != 27501 || l.Entries[1].GamePort != 27500 ||
+		l.Entries[1].StartID != [8]byte{0x90, 2} || l.Entries[1].Flags != 0 {
+		t.Errorf("entries %+v", l.Entries)
+	}
+	if v := p.Snapshot(fxTime.Add(time.Second)); len(v.Servers) != 2 || v.Counters.Replaced != 1 || v.Counters.Refused[RefusedPoolFull] != 0 {
+		t.Errorf("servers %+v counters %+v", v.Servers, v.Counters)
+	}
+	if code := errCode(t, s1.serverUpdate(true, nil, fxTime.Add(2*time.Second))); code != ErrCodeSessionUnknown {
+		t.Errorf("stopped server: code %d, want 3", code)
+	}
+
+	// The address compared is the listed one: a server elsewhere that
+	// advertises this address and port takes the place too.
+	d = fxSrvDetails
+	d.InstanceID, d.Name = [8]byte{0x80, 10}, "advertised"
+	d.AdvFamily, d.AdvAddr = FamilyIPv4, [4]byte{192, 0, 2, 2}
+	s3 := newClient(t, p, RoleServer, "192.0.2.77:27500", EncodeServerDetails(d))
+	s3.register(fxTime.Add(3 * time.Second))
+	v := p.Snapshot(fxTime.Add(3 * time.Second))
+	if len(v.Servers) != 2 || v.Servers[0].Name != "other port" || v.Servers[1].Name != "advertised" {
+		t.Errorf("servers %+v", v.Servers)
+	}
+}
+
+func TestRestartedHostReplacesItself(t *testing.T) {
+	p := newTestPool(t, func(c *Config) { c.MaxHosts = 3 })
+	body := func(instance byte, port uint16, name string) []byte {
+		d := fxHostDetails
+		d.InstanceID, d.ListenPort, d.Name = [8]byte{instance}, port, name
+		return EncodeHostDetails(d)
+	}
+	newClient(t, p, RoleHost, "192.0.2.1:27600", body(1, 27600, "before")).register(fxTime)
+	newClient(t, p, RoleHost, "192.0.2.1:27601", body(2, 27601, "other port")).register(fxTime)
+	newClient(t, p, RoleHost, "192.0.2.2:27600", body(3, 27600, "other address")).register(fxTime)
+	// A server on the host's address with the host's port as its game port
+	// is another role and stays.
+	d := fxSrvDetails
+	d.GamePort = 27600
+	newClient(t, p, RoleServer, "192.0.2.1:27600", EncodeServerDetails(d)).register(fxTime)
+
+	// The source port is not compared: a NAT can give a new one.
+	newClient(t, p, RoleHost, "192.0.2.1:40000", body(4, 27600, "after")).register(fxTime)
+	v := p.Snapshot(fxTime)
+	var names []string
+	for _, h := range v.Hosts {
+		names = append(names, h.Name)
+	}
+	if got := strings.Join(names, ","); got != "other port,other address,after" {
+		t.Errorf("hosts %s", got)
+	}
+	if len(v.Servers) != 1 || v.Counters.Replaced != 1 {
+		t.Errorf("servers %d, replaced %d", len(v.Servers), v.Counters.Replaced)
+	}
+
+	// A registration can replace two sessions: one by its instance id, one
+	// by its address.
+	newClient(t, p, RoleHost, "192.0.2.2:27600", body(4, 27600, "moved")).register(fxTime)
+	v = p.Snapshot(fxTime)
+	if len(v.Hosts) != 2 || v.Hosts[1].Name != "moved" || v.Counters.Replaced != 3 {
+		t.Errorf("hosts %+v, replaced %d", v.Hosts, v.Counters.Replaced)
+	}
+
+	// Hosts with no listen port given do not replace each other.
+	p = newTestPool(t, nil)
+	newClient(t, p, RoleHost, "192.0.2.1:1", body(1, 0, "a")).register(fxTime)
+	newClient(t, p, RoleHost, "192.0.2.1:2", body(2, 0, "b")).register(fxTime)
+	if n := len(p.Snapshot(fxTime).Hosts); n != 2 {
+		t.Errorf("%d hosts with listen port 0, want 2", n)
+	}
+}
+
+func TestListVersionStart(t *testing.T) {
+	// Random, never 0, and not the same from one tracker start to the next.
+	seen := make(map[uint32]bool)
+	for i := 0; i < 8; i++ {
+		v := New(Config{}).Snapshot(fxTime).ListVersion
+		if v == 0 {
+			t.Error("list version starts at 0")
+		}
+		seen[v] = true
+	}
+	if len(seen) < 7 {
+		t.Errorf("8 pools started with only %d different list versions", len(seen))
+	}
+	// Set by Config, and it goes from the highest number to 1, not to 0.
+	p := newTestPool(t, func(c *Config) { c.ListVersion = 0xFFFFFFFF })
+	if v := p.Snapshot(fxTime).ListVersion; v != 0xFFFFFFFF {
+		t.Errorf("list version %d, want the one in Config", v)
+	}
+	newClient(t, p, RoleServer, "192.0.2.2:2000", serverBody(1, "s", 0)).register(fxTime)
+	if v := p.Snapshot(fxTime).ListVersion; v != 1 {
+		t.Errorf("list version after the highest is %d, want 1", v)
+	}
+}
+
+func TestServersPastTheListSize(t *testing.T) {
+	var log bytes.Buffer
+	p := newTestPool(t, func(c *Config) { c.Logger = slog.New(slog.NewTextHandler(&log, nil)) })
+	var servers []*client
+	add := func(i int) {
+		s := newClient(t, p, RoleServer, fmt.Sprintf("192.0.2.%d:2000", 10+i), serverBody(byte(i), fmt.Sprint("s", i), 0))
+		s.register(fxTime)
+		servers = append(servers, s)
+	}
+	const text = "more servers than the server list holds"
+	for i := 0; i < 16; i++ {
+		add(i)
+	}
+	if v := p.Snapshot(fxTime); v.NotListed != 0 || !v.Servers[15].Listed || strings.Contains(log.String(), text) {
+		t.Errorf("16 servers: %d not listed, log %s", v.NotListed, log.String())
+	}
+	add(16)
+	v := p.Snapshot(fxTime)
+	if v.NotListed != 1 || v.ListSize != 16 || !v.Servers[15].Listed || v.Servers[16].Listed {
+		t.Errorf("17 servers: not listed %d, list size %d", v.NotListed, v.ListSize)
+	}
+	if n := strings.Count(log.String(), text); n != 1 || !strings.Contains(log.String(), "servers=17 listed=16 not_listed=1") {
+		t.Errorf("17 servers: logged %d times: %s", n, log.String())
+	}
+	// The last server wants hosts, so it takes the place of another one. The
+	// number left out is the same and is not logged again.
+	servers[16].serverUpdate(true, nil, fxTime)
+	v = p.Snapshot(fxTime)
+	if v.NotListed != 1 || v.Servers[15].Listed || !v.Servers[16].Listed {
+		t.Errorf("after wants hosts: %d not listed", v.NotListed)
+	}
+	if n := strings.Count(log.String(), text); n != 1 {
+		t.Errorf("logged %d times, want 1", n)
+	}
+	// Back to 16, then 17 again: logged again.
+	servers[0].session(OpBye, nil, fxTime)
+	if v := p.Snapshot(fxTime); v.NotListed != 0 {
+		t.Errorf("after BYE: %d not listed", v.NotListed)
+	}
+	add(17)
+	if n := strings.Count(log.String(), text); n != 2 {
+		t.Errorf("logged %d times, want 2", n)
+	}
+}
+
+func TestNamesAndRegionsArePrintable(t *testing.T) {
+	p := newTestPool(t, nil)
+	n := 0
+	try := func(role byte, region, name string) bool {
+		n++
+		hd, sd := fxHostDetails, fxSrvDetails
+		hd.InstanceID, hd.Region, hd.Name = [8]byte{1, byte(n)}, region, name
+		sd.InstanceID, sd.Region, sd.Name = [8]byte{2, byte(n)}, region, name
+		body := EncodeHostDetails(hd)
+		if role == RoleServer {
+			body = EncodeServerDetails(sd)
+		}
+		c := newClient(t, p, role, fmt.Sprintf("192.0.2.%d:1000", n), body)
+		c.challenge(fxTime)
+		out := c.send(c.registerPacket(), fxTime)
+		return len(out) > 0 && out[0].Data[2] == OpRegistered
+	}
+	refused := uint64(0)
+	for _, role := range []byte{RoleHost, RoleServer} {
+		for _, bad := range []string{"a\x1b[31", "a\x00b", "a\nb", "\x1f", "\x7f", "\xff", "\xc3"} {
+			if try(role, bad, "name") {
+				t.Errorf("%s with region %q registered", roleName(role), bad)
+			}
+			if try(role, "eu", bad) {
+				t.Errorf("%s with name %q registered", roleName(role), bad)
+			}
+			refused += 2
+		}
+		for _, good := range []string{"", "a b~", "K\u00f6ln", "\u6771\u4eac"} {
+			if !try(role, good, good) {
+				t.Errorf("%s with name and region %q refused", roleName(role), good)
+			}
+		}
+	}
+	if got := p.Snapshot(fxTime).Counters.Refused[RefusedMalformed]; got != refused {
+		t.Errorf("malformed = %d, want %d", got, refused)
+	}
+}
+
+// TestMarksFollowWhereBrainsComeFrom checks which brains are marked for each
+// kind of host and server.
+func TestMarksFollowWhereBrainsComeFrom(t *testing.T) {
+	const ver = 0x0001000200030004
+	installed := []HostBrain{{Name: "GoalHunter", Version: ver, Flags: BrainFlagInstalled}}
+	cached := []HostBrain{{Name: "GoalHunter", Version: ver}}
+	otherVersion := []HostBrain{{Name: "GoalHunter", Version: 5, Flags: BrainFlagInstalled}}
+	cases := []struct {
+		name         string
+		officialOnly bool
+		brains       []HostBrain
+		customServer bool
+		marked       bool
+	}{
+		{"official-only host, installed", true, installed, false, false},
+		{"official-only host, installed, custom server", true, installed, true, false},
+		{"official-only host, in the cache only", true, cached, false, true},
+		{"official-only host, in the cache only, custom server", true, cached, true, true},
+		{"official-only host, other version", true, otherVersion, false, true},
+		{"official-only host, none, custom server", true, nil, true, true},
+		{"downloading host, none, custom server", false, nil, true, false},
+		{"downloading host, other version, custom server", false, otherVersion, true, false},
+		{"downloading host, in the cache, custom server", false, cached, true, false},
+		{"downloading host, in the cache, server sends no code", false, cached, false, true},
+		{"downloading host, none, server sends no code", false, nil, false, true},
+		{"downloading host, installed, server sends no code", false, installed, false, false},
+	}
+	for _, c := range cases {
+		p := newTestPool(t, nil)
+		d := fxHostDetails
+		d.Brains = c.brains
+		d.Flags = HostFlagBrainsFromSrv
+		if c.officialOnly {
+			d.Flags = HostFlagOfficialOnly
+		}
+		newClient(t, p, RoleHost, "192.0.2.1:1000", EncodeHostDetails(d)).register(fxTime)
+		var flags byte
+		if c.customServer {
+			flags = ServerFlagCustomCode
+		}
+		s := newClient(t, p, RoleServer, "192.0.2.2:2000", serverBody(1, "s", flags))
+		s.register(fxTime)
+		s.serverUpdate(false, []HostBrain{{Name: "GoalHunter", Version: ver}}, fxTime)
+		marks := p.Snapshot(fxTime).Marks
+		if got := len(marks) == 1; got != c.marked {
+			t.Errorf("%s: marks %+v, want marked %v", c.name, marks, c.marked)
+		}
+	}
+}
+
+func TestBrainViewFlags(t *testing.T) {
+	p := newTestPool(t, nil)
+	d := fxHostDetails
+	d.Brains = []HostBrain{
+		{Name: "no table, installed", Flags: BrainFlagInstalled},
+		{Name: "no table, cache", Flags: 0},
+		{Name: "table, same", Flags: BrainFlagHasTable | BrainFlagInstalled | BrainFlagMatchesTable},
+		{Name: "table, differs", Flags: BrainFlagHasTable | BrainFlagInstalled},
+	}
+	newClient(t, p, RoleHost, "192.0.2.1:1000", EncodeHostDetails(d)).register(fxTime)
+	text := func(b *bool) string {
+		if b == nil {
+			return "nil"
+		}
+		return fmt.Sprint(*b)
+	}
+	var got []string
+	for _, b := range p.Snapshot(fxTime).Hosts[0].Brains {
+		got = append(got, text(b.Installed)+" "+text(b.MatchesTable))
+	}
+	if s := strings.Join(got, ","); s != "true nil,false nil,true true,true false" {
+		t.Errorf("installed and matches_table: %s", s)
 	}
 }

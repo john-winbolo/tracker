@@ -16,9 +16,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
-	"net/netip"
 	"os"
 	"os/signal"
 	"strings"
@@ -53,6 +54,49 @@ const (
 	envPoolPageAuth = "TRACKER_POOL_PAGE_AUTH"
 )
 
+// The pool keys and the page login come from a file named by a flag, or from
+// an environment variable. Giving both for the same thing is an error, so it
+// is never unclear which one is in use. An empty variable is the same as
+// none. No error text repeats a key or a password.
+
+// loadPoolKeys reads the pool keys from file (-pool-keys) or from env, the
+// text of TRACKER_POOL_KEYS, and says which of the two it used. With neither
+// it returns no keys, and the pool is off.
+func loadPoolKeys(file, env string) (keys map[byte][]byte, from string, err error) {
+	switch {
+	case file != "" && env != "":
+		return nil, "", errors.New("give the pool keys with -pool-keys or with " + envPoolKeys + ", not both")
+	case file != "":
+		keys, err = pool.LoadKeys(file)
+		return keys, "-pool-keys", err
+	case env != "":
+		if keys, err = pool.ParseKeysEnv(env); err != nil {
+			err = fmt.Errorf("%s: %w", envPoolKeys, err)
+		}
+		return keys, envPoolKeys, err
+	}
+	return nil, "", nil
+}
+
+// loadPageAuth reads the pool page login from file (-pool-page-auth) or from
+// env, the text of TRACKER_POOL_PAGE_AUTH, and says which of the two it
+// used. With neither it returns nil, and the page is not served.
+func loadPageAuth(file, env string) (auth *httpsrv.PageAuth, from string, err error) {
+	switch {
+	case file != "" && env != "":
+		return nil, "", errors.New("give the pool page login with -pool-page-auth or with " + envPoolPageAuth + ", not both")
+	case file != "":
+		auth, err = httpsrv.LoadPageAuth(file)
+		return auth, "-pool-page-auth", err
+	case env != "":
+		if auth, err = httpsrv.ParsePageAuth(strings.NewReader(env)); err != nil {
+			err = fmt.Errorf("%s: %w", envPoolPageAuth, err)
+		}
+		return auth, envPoolPageAuth, err
+	}
+	return nil, "", nil
+}
+
 func main() {
 	var (
 		udpAddr  = flag.String("udp", defaultUDPAddr, "UDP listen address (INFO_PACKET, WBKA, punch)")
@@ -62,7 +106,7 @@ func main() {
 		bansFile = flag.String("bans", "", "Path to a bans file (one substring match per line; missing file is OK)")
 		poolKeys = flag.String("pool-keys", "", "Path to the bot pool key file (one \"id key\" pair per line); with none the pool is off")
 		poolHost = flag.Int("pool-max-hosts", pool.DefaultMaxHosts, "Most Bot Hosts in the bot pool")
-		poolSrv  = flag.Int("pool-max-servers", pool.DefaultMaxServers, "Most servers in the bot pool")
+		poolSrv  = flag.Int("pool-max-servers", pool.DefaultMaxServers, "Most servers in the bot pool; the list sent to hosts holds 16")
 		pageAuth = flag.String("pool-page-auth", "", "Path to a file with one \"user:password\" line for the /pool page; without it the page is not served")
 		debug    = flag.Bool("debug", false, "Enable debug logging")
 	)
@@ -81,37 +125,15 @@ func main() {
 		os.Exit(1)
 	}
 
-	// The pool keys and the page login come from a file named by a flag, or
-	// from an environment variable. Giving both for the same thing stops
-	// the tracker, so it is never unclear which one is in use.
-	envKeys := os.Getenv(envPoolKeys)
-	envAuth := os.Getenv(envPoolPageAuth)
-	if *poolKeys != "" && envKeys != "" {
-		logger.Error("give the pool keys with -pool-keys or with " + envPoolKeys + ", not both")
+	keys, keysFrom, err := loadPoolKeys(*poolKeys, os.Getenv(envPoolKeys))
+	if err != nil {
+		logger.Error("loading pool keys", "err", err)
 		os.Exit(1)
 	}
-	if *pageAuth != "" && envAuth != "" {
-		logger.Error("give the pool page login with -pool-page-auth or with " + envPoolPageAuth + ", not both")
+	auth, authFrom, err := loadPageAuth(*pageAuth, os.Getenv(envPoolPageAuth))
+	if err != nil {
+		logger.Error("loading pool page login", "err", err)
 		os.Exit(1)
-	}
-
-	var keys map[byte][]byte
-	keysFrom := "no -pool-keys file and no " + envPoolKeys
-	if *poolKeys != "" {
-		keys, err = pool.LoadKeys(*poolKeys)
-		if err != nil {
-			logger.Error("loading pool keys", "path", *poolKeys, "err", err)
-			os.Exit(1)
-		}
-		keysFrom = "-pool-keys"
-	} else if envKeys != "" {
-		keys, err = pool.ParseKeysEnv(envKeys)
-		if err != nil {
-			// The error text names an entry number, never a key.
-			logger.Error("reading pool keys", "from", envPoolKeys, "err", err)
-			os.Exit(1)
-		}
-		keysFrom = envPoolKeys
 	}
 	if *poolHost < 1 || *poolSrv < 1 {
 		logger.Error("-pool-max-hosts and -pool-max-servers must be at least 1")
@@ -121,32 +143,16 @@ func main() {
 		Keys:       keys,
 		MaxHosts:   *poolHost,
 		MaxServers: *poolSrv,
-		Refused:    func(a netip.Addr) bool { return bl.Exists(a.String()) },
 		Logger:     logger,
 	})
 	if pl.Enabled() {
 		logger.Info("bot pool on", "keys", len(keys), "from", keysFrom, "max_hosts", *poolHost, "max_servers", *poolSrv)
 	} else {
-		logger.Info("bot pool off (" + keysFrom + ")")
+		logger.Info("bot pool off (no -pool-keys file and no " + envPoolKeys + ")")
 	}
-
-	var auth *httpsrv.PageAuth
-	switch {
-	case *pageAuth != "":
-		auth, err = httpsrv.LoadPageAuth(*pageAuth)
-		if err != nil {
-			logger.Error("loading pool page auth", "path", *pageAuth, "err", err)
-			os.Exit(1)
-		}
-		logger.Info("pool page on", "path", "/pool", "from", "-pool-page-auth")
-	case envAuth != "":
-		auth, err = httpsrv.ParsePageAuth(strings.NewReader(envAuth))
-		if err != nil {
-			logger.Error("reading pool page auth", "from", envPoolPageAuth, "err", err)
-			os.Exit(1)
-		}
-		logger.Info("pool page on", "path", "/pool", "from", envPoolPageAuth)
-	default:
+	if auth != nil {
+		logger.Info("pool page on", "path", "/pool", "from", authFrom)
+	} else {
 		logger.Info("pool page off (no -pool-page-auth file and no " + envPoolPageAuth + ")")
 	}
 
