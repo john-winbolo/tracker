@@ -214,9 +214,11 @@ func basicAuth(req []byte) (user, pass string, present, ok bool) {
 }
 
 // unauthorized is the response to a request for the pool page without the
-// right credentials.
-func unauthorized() string {
-	const body = "401 Unauthorized: the pool page needs a user name and password.\n"
+// right credentials. It names the address the request came from, so the
+// operator can see what to put in the allow list.
+func unauthorized(addr string) string {
+	body := "401 Unauthorized: the pool page needs a user name and password.\n" +
+		"This request came from " + addr + ".\n"
 	return fmt.Sprintf("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"WinBolo bot pool\"\r\n"+
 		"Content-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nCache-Control: no-cache\r\n"+
 		"Connection: close\r\n\r\n%s", len(body), body)

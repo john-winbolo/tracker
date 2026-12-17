@@ -50,8 +50,11 @@ const (
 	// envPoolPageAuth holds the /pool page login as "user:password". Each is
 	// read when its flag (-pool-keys, -pool-page-auth) is not given, so a
 	// Docker container can be set up without mounting files.
-	envPoolKeys     = "TRACKER_POOL_KEYS"
-	envPoolPageAuth = "TRACKER_POOL_PAGE_AUTH"
+	// envPoolPageAllow holds the addresses that get the /pool page with no
+	// login, split by commas. It has no flag.
+	envPoolKeys      = "TRACKER_POOL_KEYS"
+	envPoolPageAuth  = "TRACKER_POOL_PAGE_AUTH"
+	envPoolPageAllow = "TRACKER_POOL_PAGE_ALLOW"
 )
 
 // The pool keys and the page login come from a file named by a flag, or from
@@ -97,6 +100,19 @@ func loadPageAuth(file, env string) (auth *httpsrv.PageAuth, from string, err er
 	return nil, "", nil
 }
 
+// loadPageAllow reads env, the text of TRACKER_POOL_PAGE_ALLOW. With none it
+// returns an empty list, and every address needs the login.
+func loadPageAllow(env string) (httpsrv.AllowList, error) {
+	if env == "" {
+		return nil, nil
+	}
+	allow, err := httpsrv.ParseAllowList(env)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", envPoolPageAllow, err)
+	}
+	return allow, nil
+}
+
 func main() {
 	var (
 		udpAddr  = flag.String("udp", defaultUDPAddr, "UDP listen address (INFO_PACKET, WBKA, punch)")
@@ -107,7 +123,7 @@ func main() {
 		poolKeys = flag.String("pool-keys", "", "Path to the bot pool key file (one \"id key\" pair per line); with none the pool is off")
 		poolHost = flag.Int("pool-max-hosts", pool.DefaultMaxHosts, "Most Bot Hosts in the bot pool")
 		poolSrv  = flag.Int("pool-max-servers", pool.DefaultMaxServers, "Most servers in the bot pool; the list sent to hosts holds 16")
-		pageAuth = flag.String("pool-page-auth", "", "Path to a file with one \"user:password\" line for the /pool page; without it the page is not served")
+		pageAuth = flag.String("pool-page-auth", "", "Path to a file with one \"user:password\" line for the /pool page; without it the page is served only to the addresses in "+envPoolPageAllow)
 		debug    = flag.Bool("debug", false, "Enable debug logging")
 	)
 	flag.Parse()
@@ -135,6 +151,11 @@ func main() {
 		logger.Error("loading pool page login", "err", err)
 		os.Exit(1)
 	}
+	allow, err := loadPageAllow(os.Getenv(envPoolPageAllow))
+	if err != nil {
+		logger.Error("loading the addresses that need no pool page login", "err", err)
+		os.Exit(1)
+	}
 	if *poolHost < 1 || *poolSrv < 1 {
 		logger.Error("-pool-max-hosts and -pool-max-servers must be at least 1")
 		os.Exit(1)
@@ -152,8 +173,14 @@ func main() {
 	}
 	if auth != nil {
 		logger.Info("pool page on", "path", "/pool", "from", authFrom)
+	} else if len(allow) > 0 {
+		logger.Info("pool page on for the addresses that need no login only (no -pool-page-auth file and no "+envPoolPageAuth+")", "path", "/pool")
 	} else {
 		logger.Info("pool page off (no -pool-page-auth file and no " + envPoolPageAuth + ")")
+	}
+
+	if len(allow) > 0 {
+		logger.Info("pool page: no login needed", "addresses", allow.String(), "from", envPoolPageAllow)
 	}
 
 	reg := registry.New()
@@ -189,7 +216,7 @@ func main() {
 		return httpsrv.Serve(ctx, *httpAddr, reg, st,
 			func() int64 { return st.PeakHTTPThreads.Load() },
 			func() int64 { return st.PeakUDPThreads.Load() },
-			pl, auth, logger)
+			pl, auth, allow, logger)
 	})
 	run("purge", func() error {
 		t := time.NewTicker(purgeInterval)

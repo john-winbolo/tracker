@@ -8,8 +8,9 @@
 //
 // The only requests answered differently are GET /pool and GET /pool.json,
 // the bot pool page (see pool.go), and only when the tracker has a page
-// password (-pool-page-auth). Every other request gets the legacy output,
-// whatever its path.
+// password (-pool-page-auth) or the request comes from an address that needs
+// none (see allow.go). Every other request gets the legacy output, whatever
+// its path.
 package httpsrv
 
 import (
@@ -35,10 +36,11 @@ const headerLiteral = "HTTP/1.1 200 OK\nContent-Type: text/html\n\n" +
 	"This is an html output of the game list<BR><BR>\r\n"
 
 // Serve listens on addr (typically ":50005") and returns when ctx is
-// cancelled. pv supplies the /pool page and auth its user name and
-// password. The page is served only when both are set; otherwise /pool
-// gets the legacy output like any other path.
-func Serve(ctx context.Context, addr string, reg *registry.Registry, st *stats.Counters, peakHTTP func() int64, peakUDP func() int64, pv PoolSource, auth *PageAuth, logger *slog.Logger) error {
+// cancelled. pv supplies the /pool page, auth its user name and password,
+// and allow the addresses that get it with no login. Without pv the page is
+// not served. Without auth it is served only to the addresses in allow;
+// for every other address /pool gets the legacy output like any other path.
+func Serve(ctx context.Context, addr string, reg *registry.Registry, st *stats.Counters, peakHTTP func() int64, peakUDP func() int64, pv PoolSource, auth *PageAuth, allow AllowList, logger *slog.Logger) error {
 	lc := net.ListenConfig{}
 	ln, err := lc.Listen(ctx, "tcp4", addr)
 	if err != nil {
@@ -63,11 +65,11 @@ func Serve(ctx context.Context, addr string, reg *registry.Registry, st *stats.C
 			}
 			continue
 		}
-		go handleConn(conn, reg, st, peakHTTP, peakUDP, pv, auth, logger)
+		go handleConn(conn, reg, st, peakHTTP, peakUDP, pv, auth, allow, logger)
 	}
 }
 
-func handleConn(conn net.Conn, reg *registry.Registry, st *stats.Counters, peakHTTP func() int64, peakUDP func() int64, pv PoolSource, auth *PageAuth, logger *slog.Logger) {
+func handleConn(conn net.Conn, reg *registry.Registry, st *stats.Counters, peakHTTP func() int64, peakUDP func() int64, pv PoolSource, auth *PageAuth, allow AllowList, logger *slog.Logger) {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(30 * time.Second))
 
@@ -78,9 +80,10 @@ func handleConn(conn net.Conn, reg *registry.Registry, st *stats.Counters, peakH
 	// bytes some clients buffer separately.
 	req := drainRequest(conn)
 
-	if pv != nil && auth != nil {
-		if page, ok := poolPage(req); ok {
-			servePoolPage(conn, req, page, pv, auth, logger)
+	if pv != nil {
+		allowed := allow.Allows(remoteIP(conn))
+		if page, ok := poolPage(req); ok && (allowed || auth != nil) {
+			servePoolPage(conn, req, page, pv, auth, allowed, logger)
 			return
 		}
 	}
