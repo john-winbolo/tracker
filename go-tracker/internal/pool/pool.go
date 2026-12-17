@@ -131,6 +131,9 @@ type session struct {
 	hostUpd  *HostUpdate
 	srvUpd   *ServerUpdate
 	instance [8]byte
+	// overSince is when the server began to run more bots than its own
+	// slots; zero while it does not.
+	overSince time.Time
 }
 
 type usedNonce struct {
@@ -461,6 +464,11 @@ func (p *Pool) handleRegister(b []byte, src netip.AddrPort, now time.Time, out *
 		return
 	}
 	s.id = id
+	if old != nil {
+		// The same program registers again, for a new name for example.
+		// Its next UPDATE ends the time if it has ended.
+		s.overSince = old.overSince
+	}
 	p.order++
 	s.order = p.order
 
@@ -583,6 +591,11 @@ func (p *Pool) handleSession(b []byte, src netip.AddrPort, now time.Time, out *[
 		} else {
 			before := s.srvUpd != nil && s.srvUpd.WantsHosts
 			s.srvUpd = &su
+			if su.BotsOverSlots() == 0 {
+				s.overSince = time.Time{}
+			} else if s.overSince.IsZero() {
+				s.overSince = now
+			}
 			listChanged = before != su.WantsHosts
 		}
 		*out = append(*out, p.updateAckPacket(s))

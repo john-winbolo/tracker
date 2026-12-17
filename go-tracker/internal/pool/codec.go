@@ -774,6 +774,12 @@ type ServerUpdate struct {
 	Brains      []HostBrain // Flags is not on the wire and stays 0
 }
 
+// BotsOverSlots is how many bots the server runs itself past its own slots:
+// bots it wants a Bot Host to run and that none has taken.
+func (u *ServerUpdate) BotsOverSlots() int {
+	return max(0, int(u.BotsLocal)-int(u.OwnSlots))
+}
+
 // EncodeServerUpdate builds a server UPDATE body. Brains past 4 are
 // dropped.
 func EncodeServerUpdate(u ServerUpdate) []byte {

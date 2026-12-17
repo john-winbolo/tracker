@@ -172,11 +172,11 @@ th, td { border: 1px solid #999; padding: 2px 6px; text-align: left; vertical-al
 <h2>Servers</h2>
 {{if .NotListed}}<p class="mark">The list sent to hosts holds {{.ListSize}} servers. {{.NotListed}} of the registered servers are not in it.</p>{{end}}
 {{if .Servers}}<table>
-<tr><th>Name</th><th>Region</th><th>Address</th><th>Build</th><th>State</th><th>Humans</th><th>Bots</th><th>On server</th><th>On pool hosts</th><th>On players</th><th>Held</th><th>Own slots</th><th>Wants hosts</th><th>Brains</th></tr>
+<tr><th>Name</th><th>Region</th><th>Address</th><th>Build</th><th>State</th><th>Humans</th><th>Bots</th><th>On server</th><th>On pool hosts</th><th>On players</th><th>Held</th><th>Own slots</th><th>Over slots</th><th>Wants hosts</th><th>Brains</th></tr>
 {{range .Servers}}<tr>
 <td>{{.Name}}{{if not .Listed}} <span class="mark">(not in the list sent to hosts)</span>{{end}}</td><td>{{.Region}}</td><td>{{.Address}}</td><td>{{.Build}}</td>
-{{if .Updated}}<td>{{.State}}</td><td>{{.Humans}}</td><td>{{.Bots}}</td><td>{{.BotsServer}}</td><td>{{.BotsPool}}</td><td>{{.BotsPlayers}}</td><td>{{.BotsHeld}}</td><td>{{.OwnSlots}}</td><td>{{yes .WantsHosts}}</td>
-{{else}}<td colspan="9">no UPDATE yet</td>{{end}}
+{{if .Updated}}<td>{{.State}}</td><td>{{.Humans}}</td><td>{{.Bots}}</td><td>{{.BotsServer}}</td><td>{{.BotsPool}}</td><td>{{.BotsPlayers}}</td><td>{{.BotsHeld}}</td><td>{{.OwnSlots}}</td><td>{{if .OverSlots}}<span class="mark">{{.OverSlots}}</span> since {{.OverSince.Format "15:04:05"}}{{else}}0{{end}}</td><td>{{yes .WantsHosts}}</td>
+{{else}}<td colspan="10">no UPDATE yet</td>{{end}}
 <td>{{range .Brains}}{{.Name}} {{.Version}}<br>{{end}}</td>
 </tr>{{end}}
 </table>{{else}}<p>No servers are registered.</p>{{end}}
