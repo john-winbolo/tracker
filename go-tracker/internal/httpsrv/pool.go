@@ -160,16 +160,16 @@ th, td { border: 1px solid #999; padding: 2px 6px; text-align: left; vertical-al
 
 <h2>Bot Hosts</h2>
 {{if .Hosts}}<table>
-<tr><th>Name</th><th>Region</th><th>Address</th><th>Build</th><th>In use</th><th>Start slots</th><th>Ceiling</th><th>CPU reserve %</th><th>Free for new servers</th><th>Room to grow</th><th>Free CPU %</th><th>Brains</th><th>Servers it knows</th></tr>
+<tr><th>Name</th><th>Region</th><th>Address</th><th>Build</th><th>Active</th><th>Servers it knows</th><th>Free</th><th>Ceiling</th><th>CPU reserve %</th><th>CPU free now %</th><th>Brains</th></tr>
 {{range .Hosts}}<tr>
 <td>{{.Name}}</td><td>{{.Region}}</td><td>{{.Address}} (listen {{.ListenPort}})</td><td>{{.Build}}</td>
-<td>{{opt .SlotsInUse}}</td><td>{{.Slots}}</td><td>{{.SlotsMax}}</td><td>{{.CPUReserve}}</td>
-<td>{{opt .FreeSlots}}</td><td>{{opt .RoomToCeiling}}</td><td>{{opt .FreeCPU}}</td>
-<td>{{range .Brains}}{{.Name}} {{.Version}}{{if isFalse .Installed}} (download cache){{end}}{{if isFalse .MatchesTable}} (files differ from the table){{end}}<br>{{end}}</td>
+<td>{{opt .SlotsInUse}}</td>
 <td>{{if .Rows}}<table class="inner">
 <tr><th>Server</th><th>Address</th><th>State</th><th>Seats</th><th>Ping ms</th></tr>
 {{range .Rows}}<tr><td>{{if .ServerName}}{{.ServerName}}{{else}}-{{end}}</td><td>{{.Address}}</td><td>{{.State}}</td><td>{{.Seats}}</td><td>{{opt .PingMS}}</td></tr>
 {{end}}</table>{{else}}none{{end}}</td>
+<td>{{opt .FreeSlots}}</td><td>{{.Ceiling}}</td><td>{{.CPUReserve}}</td><td>{{opt .FreeCPU}}</td>
+<td>{{range .Brains}}{{.Name}} {{.Version}}{{if isFalse .Installed}} (download cache){{end}}{{if isFalse .MatchesTable}} (files differ from the table){{end}}<br>{{end}}</td>
 </tr>{{end}}
 </table>{{else}}<p>No Bot Hosts are registered.</p>{{end}}
 

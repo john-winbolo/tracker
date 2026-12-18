@@ -290,7 +290,7 @@ func TestPoolJSON(t *testing.T) {
 	}
 	h := v.Hosts[0]
 	if h.Name != "<host & co>" || h.Region != "eu" || h.Address != "192.0.2.1:1000" || h.Build != "1.9.2" ||
-		*h.FreeSlots != 2 || *h.RoomToCeiling != 7 || h.FreeCPU != nil || len(h.Rows) != 1 || h.Rows[0].ServerName != "Server One" ||
+		*h.FreeSlots != 2 || h.Ceiling != 8 || h.FreeCPU != nil || len(h.Rows) != 1 || h.Rows[0].ServerName != "Server One" ||
 		h.Rows[0].State != "announcing" || h.Rows[0].PingMS != nil {
 		t.Errorf("host %+v", h)
 	}
@@ -316,7 +316,7 @@ func TestPoolHTML(t *testing.T) {
 		"&lt;host &amp; co&gt;", // names are escaped
 		"Server One",
 		"<tr><td>Server One</td><td>192.0.2.2:27500</td><td>announcing</td><td>0</td><td>-</td></tr>",
-		"<td>1</td><td>3</td><td>8</td><td>0</td>\n<td>2</td><td>7</td><td>-</td>", // in use, start, ceiling, reserve, free, room, CPU
+		"<td>2</td><td>8</td><td>0</td><td>-</td>", // free, ceiling, CPU reserve, CPU free now
 		"host has no installed copy of Roost 0000000000000002",
 		"<td><span class=\"mark\">2</span> since ", // bots over the slots
 		"<tr><td>Registrations</td><td>2</td></tr>",
