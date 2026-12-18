@@ -43,30 +43,26 @@ type RowView struct {
 
 // HostView is one Bot Host.
 type HostView struct {
-	Session    string   `json:"session"`
-	Name       string   `json:"name"`
-	Region     string   `json:"region"`
-	Address    string   `json:"address"`
-	ListenPort int      `json:"listen_port"`
-	Build      string   `json:"build"`
-	LinkProto  int      `json:"link_proto"`
-	Slots      int      `json:"slots"`
-	SlotsMax   int      `json:"slots_max"`
-	CPUReserve int      `json:"cpu_reserve"`
-	Flags      []string `json:"flags"`
-	FreeSlots  *int     `json:"free_slots"`   // free below Slots, what a new server sees; null before the first UPDATE
-	SlotsInUse *int     `json:"slots_in_use"` // null before the first UPDATE
-	// RoomToCeiling is how many more bots the host can run before it reaches
-	// its ceiling (the larger of Slots and SlotsMax). Only a server that
-	// sent the dynamic slots hello can use slots above Slots. Null before
-	// the first UPDATE.
-	RoomToCeiling *int        `json:"room_to_ceiling"`
-	FreeCPU       *int        `json:"free_cpu"`     // null when not known
-	HeldList      *uint32     `json:"list_version"` // the list version the host holds; null before the first UPDATE
-	Brains        []BrainView `json:"brains"`
-	Rows          []RowView   `json:"rows"`
-	Registered    time.Time   `json:"registered"`
-	LastUpdate    time.Time   `json:"last_update"`
+	Session    string      `json:"session"`
+	Name       string      `json:"name"`
+	Region     string      `json:"region"`
+	Address    string      `json:"address"`
+	ListenPort int         `json:"listen_port"`
+	Build      string      `json:"build"`
+	LinkProto  int         `json:"link_proto"`
+	Slots      int         `json:"slots"`
+	SlotsMax   int         `json:"slots_max"`
+	Ceiling    int         `json:"ceiling"` // the most bots the host runs: the larger of Slots and SlotsMax
+	CPUReserve int         `json:"cpu_reserve"`
+	Flags      []string    `json:"flags"`
+	FreeSlots  *int        `json:"free_slots"`   // as the host announces it to servers; null before the first UPDATE
+	SlotsInUse *int        `json:"slots_in_use"` // null before the first UPDATE
+	FreeCPU    *int        `json:"free_cpu"`     // null when not known
+	HeldList   *uint32     `json:"list_version"` // the list version the host holds; null before the first UPDATE
+	Brains     []BrainView `json:"brains"`
+	Rows       []RowView   `json:"rows"`
+	Registered time.Time   `json:"registered"`
+	LastUpdate time.Time   `json:"last_update"`
 }
 
 // ServerView is one server.
@@ -249,6 +245,7 @@ func hostView(s *session, serverByAddr map[netip.AddrPort]string) HostView {
 		LinkProto:  int(d.LinkProto),
 		Slots:      int(d.Slots),
 		SlotsMax:   int(d.SlotsMax),
+		Ceiling:    max(int(d.Slots), int(d.SlotsMax)),
 		CPUReserve: int(d.CPUReserve),
 		Flags:      []string{},
 		Brains:     []BrainView{},
@@ -277,7 +274,6 @@ func hostView(s *session, serverByAddr map[netip.AddrPort]string) HostView {
 	if u := s.hostUpd; u != nil {
 		hv.FreeSlots = intp(int(u.FreeSlots))
 		hv.SlotsInUse = intp(int(u.SlotsInUse))
-		hv.RoomToCeiling = intp(max(0, max(int(d.Slots), int(d.SlotsMax))-int(u.SlotsInUse)))
 		if u.FreeCPU != 255 {
 			hv.FreeCPU = intp(int(u.FreeCPU))
 		}
