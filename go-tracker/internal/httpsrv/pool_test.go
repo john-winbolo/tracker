@@ -96,7 +96,7 @@ func poolWithHostAndServer(t *testing.T) *pool.Pool {
 		Brains: []pool.HostBrain{{Name: "GoalHunter", Version: 1, Flags: pool.BrainFlagInstalled}},
 	}))
 	sid, skey := register("192.0.2.2:27500", pool.RoleServer, pool.EncodeServerDetails(pool.ServerDetails{
-		InstanceID: [8]byte{2}, Build: [3]byte{1, 9, 2}, GamePort: 27500, Region: "us", Name: "Server One",
+		InstanceID: [8]byte{2}, Build: [3]byte{1, 9, 2}, GamePort: 27500, Name: "Server One",
 	}))
 	p.Handle(pool.EncodeSession(pool.SessionPacket{Op: pool.OpUpdate, Version: 1, SessionID: hid, Seq: 1,
 		Body: pool.EncodeHostUpdate(pool.HostUpdate{FreeSlots: 2, SlotsInUse: 1, FreeCPU: 255, Rows: []pool.HostRow{
@@ -316,7 +316,9 @@ func TestPoolHTML(t *testing.T) {
 		"&lt;host &amp; co&gt;", // names are escaped
 		"Server One",
 		"<tr><td>Server One</td><td>192.0.2.2:27500</td><td>announcing</td><td>0</td><td>-</td></tr>",
-		"<td>2</td><td>8</td><td>0</td><td>-</td>", // free, ceiling, CPU reserve, CPU free now
+		"<td>&lt;host &amp; co&gt;</td><td>eu</td>", // a region as given
+		"<td>Server One</td><td>-</td>",             // no region: a dash
+		"<td>2</td><td>8</td><td>0</td><td>-</td>",  // free, ceiling, CPU reserve, CPU free now
 		"host has no installed copy of Roost 0000000000000002",
 		"<td><span class=\"mark\">2</span> since ", // bots over the slots
 		"<tr><td>Registrations</td><td>2</td></tr>",
