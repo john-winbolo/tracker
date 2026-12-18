@@ -150,6 +150,7 @@ var poolTemplate = template.Must(template.New("pool").Funcs(template.FuncMap{
 <style>
 body { font-family: sans-serif; margin: 16px; }
 table { border-collapse: collapse; margin-bottom: 16px; }
+table.inner { margin: 0; font-size: 90%; }
 th, td { border: 1px solid #999; padding: 2px 6px; text-align: left; vertical-align: top; }
 .mark { color: #b00; font-weight: bold; }
 </style></head><body>
@@ -165,7 +166,10 @@ th, td { border: 1px solid #999; padding: 2px 6px; text-align: left; vertical-al
 <td>{{.Slots}} (ceiling {{.SlotsMax}}, CPU reserve {{.CPUReserve}}%)</td>
 <td>{{opt .FreeSlots}}</td><td>{{opt .SlotsInUse}}</td><td>{{opt .FreeCPU}}</td>
 <td>{{range .Brains}}{{.Name}} {{.Version}}{{if isFalse .Installed}} (download cache){{end}}{{if isFalse .MatchesTable}} (files differ from the table){{end}}<br>{{end}}</td>
-<td>{{range .Rows}}{{.Address}}{{if .ServerName}} ({{.ServerName}}){{end}}: {{.State}}, seats {{.Seats}}, ping {{opt .PingMS}}<br>{{end}}</td>
+<td>{{if .Rows}}<table class="inner">
+<tr><th>Server</th><th>Address</th><th>State</th><th>Seats</th><th>Ping ms</th></tr>
+{{range .Rows}}<tr><td>{{if .ServerName}}{{.ServerName}}{{else}}-{{end}}</td><td>{{.Address}}</td><td>{{.State}}</td><td>{{.Seats}}</td><td>{{opt .PingMS}}</td></tr>
+{{end}}</table>{{else}}none{{end}}</td>
 </tr>{{end}}
 </table>{{else}}<p>No Bot Hosts are registered.</p>{{end}}
 

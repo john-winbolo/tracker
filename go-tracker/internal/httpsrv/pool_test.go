@@ -315,7 +315,7 @@ func TestPoolHTML(t *testing.T) {
 		"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n",
 		"&lt;host &amp; co&gt;", // names are escaped
 		"Server One",
-		"192.0.2.2:27500 (Server One): announcing, seats 0, ping -",
+		"<tr><td>Server One</td><td>192.0.2.2:27500</td><td>announcing</td><td>0</td><td>-</td></tr>",
 		"host has no installed copy of Roost 0000000000000002",
 		"<td><span class=\"mark\">2</span> since ", // bots over the slots
 		"<tr><td>Registrations</td><td>2</td></tr>",
